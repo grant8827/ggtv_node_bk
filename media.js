@@ -17,12 +17,15 @@ export function createMediaStore({ dir, maxUploadBytes, HttpError }) {
   }
 
   // Streams the request body to disk. The browser sends the raw file with its name in X-File-Name.
-  async function upload(request) {
+  // Videos by default; `types` and `maxBytes` allow other files (the virtual studio's images).
+  async function upload(request, { types = null, maxBytes = maxUploadBytes, typeError = "Only video files can be uploaded" } = {}) {
     const type = String(request.headers["content-type"] || "").split(";")[0].trim();
-    if (!type.startsWith("video/")) throw new HttpError(415, "Only video files can be uploaded");
+    if (types ? !types.includes(type) : !type.startsWith("video/")) throw new HttpError(415, typeError);
     const length = Number(request.headers["content-length"]);
     if (!Number.isFinite(length) || length <= 0) throw new HttpError(411, "The upload is missing its file size");
-    if (length > maxUploadBytes) throw new HttpError(413, `Files can be up to ${Math.floor(maxUploadBytes / 1e9)} GB`);
+    if (length > maxBytes) {
+      throw new HttpError(413, maxBytes >= 1e9 ? `Files can be up to ${Math.floor(maxBytes / 1e9)} GB` : `Files can be up to ${Math.floor(maxBytes / 1e6)} MB`);
+    }
     if (length > (await usage()).free) throw new HttpError(507, "Not enough space left on the server for this file");
 
     let name = "video";
@@ -62,7 +65,7 @@ export function createMediaStore({ dir, maxUploadBytes, HttpError }) {
   async function serve(request, response, media) {
     const file = path.join(dir, media.file);
     const info = await stat(file).catch(() => null);
-    if (!info) throw new HttpError(404, "The video file is missing on the server");
+    if (!info) throw new HttpError(404, "The file is missing on the server");
     const headers = { "Content-Type": media.type, "Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600" };
 
     const range = /^bytes=(\d*)-(\d*)$/.exec(String(request.headers.range || ""));

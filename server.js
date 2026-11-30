@@ -113,6 +113,10 @@ function defaultDb() {
     restream: Object.fromEntries(Object.entries(PLATFORMS).map(([id, platform]) => [id, { serverUrl: platform.defaultServerUrl, streamKey: "" }])),
     // Guest invite links: { id, name, token, createdAt }. Anyone with the link can join as that guest.
     guests: [],
+    // Virtual studio: uploaded backgrounds and desks ({ id, kind, name, type, size, file, uploadedAt })
+    // stored with the media files, and named presets ({ id, name, config, updatedAt }).
+    studioAssets: [],
+    studioPresets: [],
   };
 }
 
@@ -657,6 +661,25 @@ function scheduleInput(body, ignoreId) {
   };
 }
 
+// Virtual studio images: backgrounds can be any common picture; desks need transparency.
+const ASSET_TYPES = {
+  background: { types: ["image/jpeg", "image/png", "image/webp"], maxBytes: 15e6, typeError: "Backgrounds must be JPG, PNG or WebP images" },
+  desk: { types: ["image/png", "image/webp"], maxBytes: 15e6, typeError: "Desks must be PNG (or WebP) images with a transparent background" },
+};
+
+function assetView({ id, kind, name, type, size, uploadedAt }) {
+  return { id, kind, name, type, size, uploadedAt, url: `/api/studio/assets/${id}/file` };
+}
+
+// A preset is a name plus the studio's own settings object, which only the studio reads.
+function presetInput(body) {
+  const name = text(body.name, "Preset name", { min: 1, max: 60 });
+  const config = body.config;
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new HttpError(400, "The preset has no settings");
+  if (JSON.stringify(config).length > 20000) throw new HttpError(400, "The preset's settings are too large");
+  return { name, config };
+}
+
 function playlistInput(body) {
   const name = text(body.name, "Playlist name", { min: 1, max: 80 });
   return { name, items: itemsInput(body.items, 500) };
@@ -718,6 +741,9 @@ const contentTypes = {
   ".ico": "image/x-icon",
   ".webmanifest": "application/manifest+json",
   ".woff2": "font/woff2",
+  // The virtual studio's background removal (MediaPipe runtime and model).
+  ".wasm": "application/wasm",
+  ".tflite": "application/octet-stream",
 };
 
 async function staticFile(pathname) {
@@ -861,6 +887,50 @@ const routes = [
   ["POST", /^\/api\/studio\/restream\/(\w+)\/stop$/, true, (request, response, { params }) => {
     restreams.stop(restreamPlatform(params[0]));
     sendJson(response, 200, studioLive());
+  }],
+
+  ["GET", "/api/studio/assets", true, (request, response) => sendJson(response, 200, db.studioAssets.map(assetView))],
+  ["POST", "/api/studio/assets", true, async (request, response) => {
+    const kind = new URL(request.url, "http://localhost").searchParams.get("kind");
+    if (!ASSET_TYPES[kind]) throw new HttpError(400, "Choose whether this is a background or a desk");
+    if (db.studioAssets.filter((asset) => asset.kind === kind).length >= 60) throw new HttpError(400, `Delete some ${kind}s first (60 at most)`);
+    const asset = { ...(await mediaStore.upload(request, ASSET_TYPES[kind])), kind };
+    delete asset.durationSeconds;
+    db.studioAssets.push(asset);
+    await saveDb();
+    sendJson(response, 201, assetView(asset));
+  }],
+  ["GET", /^\/api\/studio\/assets\/([\w-]+)\/file$/, true, async (request, response, { params }) => {
+    await mediaStore.serve(request, response, db.studioAssets[findIndex(db.studioAssets, params[0], "Image")]);
+  }],
+  ["DELETE", /^\/api\/studio\/assets\/([\w-]+)$/, true, async (request, response, { params }) => {
+    const index = findIndex(db.studioAssets, params[0], "Image");
+    const users = db.studioPresets.filter((preset) => JSON.stringify(preset.config).includes(params[0])).map((preset) => preset.name);
+    if (users.length) throw new HttpError(409, `This image is used by the preset${users.length > 1 ? "s" : ""}: ${users.join(", ")}`);
+    const [asset] = db.studioAssets.splice(index, 1);
+    await saveDb();
+    await mediaStore.remove(asset);
+    sendJson(response, 200, { ok: true });
+  }],
+
+  ["GET", "/api/studio/presets", true, (request, response) => sendJson(response, 200, db.studioPresets)],
+  ["POST", "/api/studio/presets", true, async (request, response) => {
+    if (db.studioPresets.length >= 50) throw new HttpError(400, "Delete some presets first (50 at most)");
+    const preset = { id: randomUUID(), ...presetInput(await readJson(request)), updatedAt: new Date().toISOString() };
+    db.studioPresets.push(preset);
+    await saveDb();
+    sendJson(response, 201, preset);
+  }],
+  ["PUT", /^\/api\/studio\/presets\/([\w-]+)$/, true, async (request, response, { params }) => {
+    const index = findIndex(db.studioPresets, params[0], "Preset");
+    db.studioPresets[index] = { id: params[0], ...presetInput(await readJson(request)), updatedAt: new Date().toISOString() };
+    await saveDb();
+    sendJson(response, 200, db.studioPresets[index]);
+  }],
+  ["DELETE", /^\/api\/studio\/presets\/([\w-]+)$/, true, async (request, response, { params }) => {
+    db.studioPresets.splice(findIndex(db.studioPresets, params[0], "Preset"), 1);
+    await saveDb();
+    sendJson(response, 200, { ok: true });
   }],
 
   ["GET", "/api/studio/guests", true, (request, response) => sendJson(response, 200, guestInvites())],
