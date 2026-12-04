@@ -429,7 +429,9 @@ const rtmpUrl = () => db.settings.rtmpIngestUrl || defaultRtmpUrl;
 function publicLive() {
   const { isLive, title, description, startedAt, encoderConnected } = db.live;
   const run = playout.status();
-  const source = isLive ? "live" : run.state === "playing" ? "playlist" : "off";
+  // "starting" is the few seconds while the next programme loads: still the playlist for viewers, so
+  // the apps don't flash OFF AIR between programmes.
+  const source = isLive ? "live" : run.state === "playing" || run.state === "starting" ? "playlist" : "off";
   // A scheduled show takes over from the playlist, so its videos after that start aren't coming up.
   const now = new Date().toISOString();
   const nextShow = db.schedule.filter((entry) => entry.kind !== "break" && entry.start > now).map((entry) => entry.start).sort()[0];
