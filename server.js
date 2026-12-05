@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -13,6 +13,7 @@ import { PLATFORMS, startRestreams } from "./restream.js";
 import { attachGuestRoom } from "./guestRoom.js";
 import { DEFAULT_LOGO, startChannelOutput } from "./channelOutput.js";
 import { FREQUENCIES, firstOverlap, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
+import { codeEmail, createMailer, inviteEmail } from "./mailer.js";
 
 const port = Number(process.env.PORT) || 3001;
 const appDir = path.dirname(fileURLToPath(import.meta.url));
@@ -48,6 +49,22 @@ const sessions = new Map();
 const loginFailures = new Map();
 const maxLoginFailures = 5;
 const loginLockMs = 15 * 60 * 1000;
+
+// Program hosts sign in from their emailed link with a 6-digit code sent to the same address.
+const DAY_MS = 86400000;
+const hostCookie = "ggtv_host";
+const hostSessionTtlMs = 2 * 60 * 60 * 1000;
+const hostSessions = new Map();
+const hostCodes = new Map();
+const hostCodeTtlMs = 10 * 60 * 1000;
+const hostCodeMinGapMs = 60 * 1000;
+const hostCodesPerHour = 5;
+const hostCodeTries = 5;
+// Hosts can't upload or remove a program from this long before it airs until it has ended.
+const programLockMs = (Number(process.env.PROGRAM_LOCK_MINUTES) || 60) * 60000;
+// A host's file is cleared this long after the airing it was for, freeing the host to upload the next one.
+const programClearAfterMs = 5 * 60000;
+const mailer = createMailer();
 
 // ---------- storage ----------
 
@@ -226,6 +243,18 @@ function cookieHeader(value, maxAgeSeconds) {
   ].filter(Boolean).join("; ");
 }
 
+// The host sign-in cookie is only sent to the host's own API.
+function hostCookieHeader(value, maxAgeSeconds) {
+  return [
+    `${hostCookie}=${value}`,
+    "Path=/api/host",
+    "HttpOnly",
+    "SameSite=Strict",
+    `Max-Age=${maxAgeSeconds}`,
+    secureCookie ? "Secure" : "",
+  ].filter(Boolean).join("; ");
+}
+
 function clientIp(request) {
   // Behind Railway's edge proxy the socket address is the proxy, so use the client IP it forwards.
   if (onRailway && request.headers["x-real-ip"]) return String(request.headers["x-real-ip"]);
@@ -361,8 +390,37 @@ function breakOccurrences(fromMs, toMs) {
     .sort((a, b) => a.start.localeCompare(b.start));
 }
 
+const repeats = (entry) => Boolean(entry.repeat && entry.repeat.frequency !== "once");
+
+// The airing a host's file is for: the first one that starts after it was uploaded.
+function programTarget(entry) {
+  const file = entry.items?.[0];
+  if (entry.kind !== "program" || !file?.uploadedAt) return null;
+  const fromMs = Date.parse(file.uploadedAt);
+  return occurrences(entry, fromMs, fromMs + 400 * DAY_MS, 3).find((time) => Date.parse(time.start) > fromMs) ?? null;
+}
+
+// The program's airing on now, or else its next one.
+function nextAiring(entry, nowMs = Date.now()) {
+  return occurrences(entry, nowMs, nowMs + 400 * DAY_MS, 1)[0] ?? null;
+}
+
+// The program airing right now, if any, and whether its host's file is the one for this airing.
+function programAiring(nowMs) {
+  for (const entry of db.schedule) {
+    if (entry.kind !== "program") continue;
+    const time = occurrences(entry, nowMs, nowMs + 1, 1)[0];
+    if (time) return { entry, time, hasFile: programTarget(entry)?.start === time.start };
+  }
+  return null;
+}
+
+// Program airings that have played their file to the end (so a restart doesn't play it again).
+const finishedPrograms = new Set();
+
 // What the server channel plays when nobody is live from the studio, in priority order:
-// a due break (played once), a scheduled playlist slot, then the channel fill playlist.
+// a due break (played once), a program's host file (played once), a scheduled playlist slot,
+// then the channel fill playlist.
 // Live-show slots need the studio, so the fill keeps playing through them.
 function playoutPlan() {
   if (db.live.isLive) return null;
@@ -381,6 +439,24 @@ function playoutPlan() {
         activeBreakId = null;
       },
     };
+  }
+
+  // A program plays its host's file once from the start of the airing; if the host sent nothing,
+  // or the file ends early, the fill playlist plays.
+  const airing = programAiring(Date.now());
+  if (airing?.hasFile) {
+    const { entry, time } = airing;
+    const airingId = `${entry.id}@${time.start}`;
+    const items = finishedPrograms.has(airingId) ? [] : playableItems(entry.items);
+    const length = items[0]?.durationMinutes ?? 0;
+    const over = length > 0 && Date.now() >= Date.parse(time.start) + length * 60000;
+    if (items.length && !over) {
+      return {
+        key: `program:${airingId}:${items[0].mediaId}`, kind: "program", id: airingId, title: entry.title, playlistName: entry.title,
+        items, loop: false, alignTo: time.start,
+        onFinished: () => finishedPrograms.add(airingId),
+      };
+    }
   }
 
   const slot = db.schedule.find((entry) => entry.kind === "playlist" && entry.start <= now && entry.end > now);
@@ -426,6 +502,17 @@ const hlsBaseUrl = () => db.settings.hlsBaseUrl || defaultHlsBaseUrl;
 // The server address shown to encoders (OBS, vMix).
 const rtmpUrl = () => db.settings.rtmpIngestUrl || defaultRtmpUrl;
 
+// Shows in the programme guide: one-off slots, and each airing of a repeating program in the
+// next two weeks. Breaks are for the automation, not the guide.
+function guideEntries(nowMs) {
+  return db.schedule
+    .filter((entry) => entry.kind !== "break")
+    .flatMap((entry) => repeats(entry)
+      ? occurrences(entry, nowMs, nowMs + 14 * DAY_MS, 100).map((time) => ({ ...entry, ...time, id: `${entry.id}@${time.start}`, seriesId: entry.id }))
+      : Date.parse(entry.end) > nowMs ? [entry] : [])
+    .sort((a, b) => a.start.localeCompare(b.start));
+}
+
 function publicLive() {
   const { isLive, title, description, startedAt, encoderConnected } = db.live;
   const run = playout.status();
@@ -434,7 +521,7 @@ function publicLive() {
   const source = isLive ? "live" : run.state === "playing" || run.state === "starting" ? "playlist" : "off";
   // A scheduled show takes over from the playlist, so its videos after that start aren't coming up.
   const now = new Date().toISOString();
-  const nextShow = db.schedule.filter((entry) => entry.kind !== "break" && entry.start > now).map((entry) => entry.start).sort()[0];
+  const nextShow = guideEntries(Date.now()).find((entry) => entry.start > now)?.start;
   const upcoming = (run.upcoming ?? []).filter((item) => !nextShow || (item.start && item.start < nextShow));
   return {
     isLive,
@@ -541,13 +628,19 @@ function scheduleView(entries, { withOccurrences = false } = {}) {
   const nowMs = Date.now();
   return [...entries]
     .sort((a, b) => a.start.localeCompare(b.start))
-    .map((entry) => ({
-      ...entry,
-      playlistName: db.playlists.find((playlist) => playlist.id === entry.playlistId)?.name ?? null,
-      ...(withOccurrences && entry.repeat && entry.repeat.frequency !== "once"
-        ? { occurrences: occurrences(entry, nowMs - 86400000, nowMs + 2 * 86400000, 500), finished: seriesFinished(entry, nowMs) }
-        : {}),
-    }));
+    .map((entry) => {
+      // A program's file plays at one airing only; the others have nothing to play.
+      const target = withOccurrences && entry.kind === "program" ? programTarget(entry) : null;
+      const withFile = (time) => entry.kind === "program" ? { ...time, items: target?.start === time.start ? entry.items : [] } : time;
+      return {
+        ...entry,
+        playlistName: db.playlists.find((playlist) => playlist.id === entry.playlistId)?.name ?? null,
+        ...(withOccurrences && entry.kind === "program" ? { fileAirsAt: target?.start ?? null, nextAiring: nextAiring(entry, nowMs), ...(repeats(entry) ? {} : withFile(entry)) } : {}),
+        ...(withOccurrences && repeats(entry)
+          ? { occurrences: occurrences(entry, nowMs - 86400000, nowMs + 2 * 86400000, 500).map(withFile), finished: seriesFinished(entry, nowMs) }
+          : {}),
+      };
+    });
 }
 
 // How often a break plays. Days and times are in the studio's time zone.
@@ -603,16 +696,33 @@ function itemsInput(rawItems, max) {
   });
 }
 
+function hostEmailInput(value) {
+  const email = text(value, "Host email", { min: 1, max: 254 });
+  if (!/^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/.test(email)) throw new HttpError(400, "Enter the host's email address, like name@example.com");
+  return email;
+}
+
+// Where two shows first clash, if they do. A one-off show is checked against every airing of the
+// other; two repeating ones over the next two months.
+function showOverlap(a, b) {
+  if (!repeats(b)) return occurrences(a, Date.parse(b.start), Date.parse(b.end), 1)[0] ?? null;
+  if (!repeats(a)) return occurrences(b, Date.parse(a.start), Date.parse(a.end), 1).length ? { start: a.start } : null;
+  const fromMs = Math.max(Date.now(), Date.parse(a.start)) - DAY_MS;
+  return firstOverlap(a, b, fromMs, fromMs + 62 * DAY_MS);
+}
+
 function scheduleInput(body, ignoreId) {
   const title = text(body.title, "Title", { min: 1, max: 120 });
   const description = text(body.description, "Description", { max: 500 });
   const start = isoDate(body.start, "Start time");
-  const kind = ["playlist", "break"].includes(body.kind) ? body.kind : "live";
+  const kind = ["playlist", "break", "program"].includes(body.kind) ? body.kind : "live";
+  const existing = ignoreId ? db.schedule.find((entry) => entry.id === ignoreId) : null;
 
   let end;
   let playlistId = null;
   let items;
   let repeat = null;
+  let program = {};
   if (kind === "break") {
     // A break plays its videos once; its end is when they're expected to finish.
     items = itemsInput(body.items, 50);
@@ -628,7 +738,21 @@ function scheduleInput(body, ignoreId) {
   } else {
     end = isoDate(body.end, "End time");
     if (end <= start) throw new HttpError(400, "End time must be after the start time");
-    if (kind === "playlist" && body.source === "videos") {
+    if (kind === "program") {
+      // A program airs once or on a repeat (once on each of those days), and its host uploads
+      // one file for each airing.
+      repeat = repeatInput({ ...body.repeat, everyMinutes: 0 });
+      if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, "The end date is before the first airing");
+      const email = hostEmailInput(body.hostEmail);
+      const previous = existing?.kind === "program" ? existing : null;
+      // A new email address gets a new link, so the previous host can't upload any more.
+      const host = previous?.host && previous.host.email.toLowerCase() === email.toLowerCase()
+        ? { ...previous.host, email }
+        : { email, token: randomBytes(24).toString("base64url"), invitedAt: null };
+      const timeZone = typeof body.timeZone === "string" && validTimeZone(body.timeZone) ? body.timeZone : repeat?.timeZone ?? "UTC";
+      items = previous?.items ?? [];
+      program = { host, timeZone };
+    } else if (kind === "playlist" && body.source === "videos") {
       // Videos picked for this slot alone (links or uploads), looping until the slot ends.
       items = itemsInput(body.items, 200);
       if (!items.length) throw new HttpError(400, "Add at least one video to this slot");
@@ -653,13 +777,22 @@ function scheduleInput(body, ignoreId) {
       }
     }
   } else {
-    const clash = db.schedule.find((entry) => entry.id !== ignoreId && !isBreak(entry) && entry.start < end && start < entry.end);
-    if (clash) throw new HttpError(409, `Overlaps with "${clash.title}"`);
+    // Shows can't overlap each other; repeating programs are compared airing by airing.
+    const candidate = { start, end, repeat };
+    for (const entry of db.schedule) {
+      if (entry.id === ignoreId || isBreak(entry)) continue;
+      const overlap = showOverlap(candidate, entry);
+      if (!overlap) continue;
+      const when = repeats(candidate) || repeats(entry)
+        ? ` (${new Date(overlap.start).toLocaleString("en-US", { timeZone: repeat?.timeZone ?? entry.repeat?.timeZone ?? "UTC", dateStyle: "medium", timeStyle: "short" })})`
+        : "";
+      throw new HttpError(409, `Overlaps with "${entry.title}"${when}`);
+    }
   }
 
   return {
     title, description, start, end, kind, playlistId, updatedAt: new Date().toISOString(),
-    ...(items ? { items } : {}), ...(kind === "break" ? { repeat } : {}),
+    ...(items ? { items } : {}), ...(kind === "break" || kind === "program" ? { repeat } : {}), ...program,
   };
 }
 
@@ -692,7 +825,7 @@ function mediaUsers(mediaId) {
   const uses = (items) => (items ?? []).some((item) => item.mediaId === mediaId);
   return [
     ...db.playlists.filter((playlist) => uses(playlist.items)).map((playlist) => playlist.name),
-    ...db.schedule.filter((entry) => uses(entry.items)).map((entry) => `${entry.kind === "break" ? "break" : "slot"} "${entry.title}"`),
+    ...db.schedule.filter((entry) => uses(entry.items)).map((entry) => `${entry.kind === "break" || entry.kind === "program" ? entry.kind : "slot"} "${entry.title}"`),
   ];
 }
 
@@ -707,6 +840,175 @@ async function mediaList() {
   const { free } = await mediaStore.usage();
   return { items: db.media.map((media) => ({ ...media, usedBy: mediaUsers(media.id) })), used, free };
 }
+
+// ---------- program hosts ----------
+
+// A program's host gets a private link by email. On it they ask for a 6-digit code (sent to the
+// same address), then upload one video for the program's next airing. To send another, they
+// remove the one there first. Uploads and removals close shortly before each airing, and a file
+// is cleared once its airing is over, so each airing gets exactly one file from the host.
+
+const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const programUploads = new Set();
+
+function programEntry(id) {
+  const entry = db.schedule[findIndex(db.schedule, id, "Schedule entry")];
+  if (entry.kind !== "program") throw new HttpError(400, "Only programs have a host");
+  return entry;
+}
+
+function hostEntry(token) {
+  const entry = db.schedule.find((item) => item.kind === "program" && item.host?.token === token);
+  if (!entry) throw new HttpError(404, "This link isn't valid any more. Ask GGTV for a new one.");
+  return entry;
+}
+
+function hostSession(request, token) {
+  const id = parseCookies(request.headers.cookie)[hostCookie];
+  const session = id && hostSessions.get(id);
+  if (!session || session.expiresAt < Date.now() || session.token !== token) return null;
+  return db.schedule.find((item) => item.kind === "program" && item.host?.token === token) ?? null;
+}
+
+function requireHost(request, token) {
+  const entry = hostSession(request, token);
+  if (!entry) throw new HttpError(401, "You're signed out. Ask for a new code to continue.");
+  return entry;
+}
+
+// Signs the host out everywhere and voids their codes (a new link, a new host, a deleted program).
+function endHostAccess(token) {
+  hostCodes.delete(token);
+  for (const [id, session] of hostSessions) if (session.token === token) hostSessions.delete(id);
+}
+
+function maskEmail(email) {
+  const [name, domain] = email.split("@");
+  return `${name.slice(0, 1)}${"*".repeat(Math.max(2, Math.min(name.length - 1, 6)))}@${domain}`;
+}
+
+const lockLabel = () => programLockMs % 3600000 === 0 ? `${programLockMs / 3600000} hour${programLockMs === 3600000 ? "" : "s"}` : `${programLockMs / 60000} minute${programLockMs === 60000 ? "" : "s"}`;
+const lockMessage = () => `Changes close ${lockLabel()} before the program airs and open again when it ends.`;
+
+// e.g. "every Monday and Friday at 9:00 PM EST"
+function airingSummary(entry) {
+  const timeZone = entry.timeZone ?? entry.repeat?.timeZone ?? "UTC";
+  const start = new Date(entry.start);
+  const time = start.toLocaleTimeString("en-US", { timeZone, hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+  if (!repeats(entry)) return start.toLocaleDateString("en-US", { timeZone, weekday: "long", month: "long", day: "numeric" }) + ` at ${time}`;
+  const { frequency, weekdays } = entry.repeat;
+  const names = weekdays.map((day) => WEEKDAY_NAMES[day]);
+  const days = frequency === "daily" ? "every day"
+    : frequency === "weekly" ? `every ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]}`
+      : `every month on day ${Number(start.toLocaleDateString("en-US", { timeZone, day: "numeric" }))}`;
+  return `${days} at ${time}`;
+}
+
+// The host's page: their program, its next airing, and the file they've sent, if any.
+function hostView(entry) {
+  const nowMs = Date.now();
+  const air = nextAiring(entry, nowMs);
+  const file = entry.items?.[0] ?? null;
+  const media = file && db.media.find((item) => item.id === file.mediaId);
+  const target = programTarget(entry);
+  const aired = Boolean(target && Date.parse(target.end) <= nowMs);
+  const locked = Boolean(air && nowMs >= Date.parse(air.start) - programLockMs && !(file && aired));
+  return {
+    title: entry.title,
+    description: entry.description,
+    schedule: airingSummary(entry),
+    lengthMinutes: Math.round((Date.parse(entry.end) - Date.parse(entry.start)) / 60000),
+    nextAiring: air,
+    locked,
+    lockMessage: lockMessage(),
+    maxUploadBytes,
+    file: file ? { name: file.fileName, size: media?.size ?? 0, durationMinutes: file.durationMinutes, uploadedAt: file.uploadedAt, airsAt: target?.start ?? null, aired } : null,
+  };
+}
+
+// The address hosts open: PUBLIC_URL if set, else the studio's own address.
+function hostLink(request, token) {
+  let base = process.env.PUBLIC_URL || "";
+  if (!base) {
+    try {
+      base = new URL(String(request.headers.origin)).origin;
+    } catch {
+      base = `${secureCookie ? "https" : "http"}://${request.headers.host}`;
+    }
+  }
+  return `${base.replace(/\/+$/, "")}/host/${token}`;
+}
+
+async function sendHostCode(entry) {
+  const { token, email } = entry.host;
+  const nowMs = Date.now();
+  const sent = (hostCodes.get(token)?.sent ?? []).filter((time) => time > nowMs - 3600000);
+  if (sent.length && nowMs - sent.at(-1) < hostCodeMinGapMs) throw new HttpError(429, "A code was just sent. Wait a minute before asking for another.");
+  if (sent.length >= hostCodesPerHour) throw new HttpError(429, "Too many codes asked for. Try again in an hour.");
+  if (!mailer.configured) throw new HttpError(503, "Email isn't set up yet, so codes can't be sent. Contact GGTV.");
+  const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
+  try {
+    await mailer.send({ to: email, ...codeEmail({ title: entry.title, code, minutes: hostCodeTtlMs / 60000 }) });
+  } catch (error) {
+    console.error("Host code email failed:", error);
+    throw new HttpError(502, "We couldn't send the code. Try again in a minute, or contact GGTV.");
+  }
+  hostCodes.set(token, { hash: digest(`${token}:${code}`), expiresAt: nowMs + hostCodeTtlMs, tries: 0, sent: [...sent, nowMs] });
+}
+
+function verifyHostCode(token, raw) {
+  const state = hostCodes.get(token);
+  if (!state?.hash || state.expiresAt < Date.now()) throw new HttpError(400, "That code has expired or was already used. Ask for a new one.");
+  const code = String(raw ?? "").replace(/\D/g, "");
+  if (code.length === 6 && timingSafeEqual(digest(`${token}:${code}`), state.hash)) {
+    state.hash = null;
+    return;
+  }
+  state.tries += 1;
+  const left = hostCodeTries - state.tries;
+  if (left <= 0) {
+    state.hash = null;
+    throw new HttpError(429, "Too many wrong codes. Ask for a new one.");
+  }
+  throw new HttpError(400, `That code isn't right. ${left} ${left === 1 ? "try" : "tries"} left.`);
+}
+
+// Uploaded program files no program (or playlist) uses any more are deleted.
+async function pruneProgramMedia() {
+  const used = new Set([...db.schedule, ...db.playlists].flatMap((entry) => (entry.items ?? []).map((item) => item.mediaId)).filter(Boolean));
+  const orphans = db.media.filter((media) => media.programId && !used.has(media.id));
+  if (!orphans.length) return;
+  db.media = db.media.filter((media) => !orphans.includes(media));
+  await saveDb();
+  await Promise.all(orphans.map((media) => mediaStore.remove(media)));
+}
+
+async function clearProgramFile(entry) {
+  entry.items = [];
+  entry.updatedAt = new Date().toISOString();
+  await saveDb();
+  await pruneProgramMedia();
+}
+
+// Once a file's airing is over it is cleared, so the host can send the next one.
+async function clearAiredPrograms() {
+  const nowMs = Date.now();
+  let changed = false;
+  for (const entry of db.schedule) {
+    if (entry.kind !== "program" || !entry.items?.length) continue;
+    const target = programTarget(entry);
+    if (target ? Date.parse(target.end) + programClearAfterMs <= nowMs : seriesFinished(entry, nowMs)) {
+      entry.items = [];
+      changed = true;
+    }
+  }
+  for (const [id, session] of hostSessions) if (session.expiresAt < nowMs) hostSessions.delete(id);
+  for (const [token, state] of hostCodes) if (state.expiresAt < nowMs - 3600000) hostCodes.delete(token);
+  if (changed) await saveDb();
+  await pruneProgramMedia();
+}
+
+setInterval(() => clearAiredPrograms().catch((error) => console.error("Program cleanup failed:", error)), 60000);
 
 // ---------- SRS hooks ----------
 
@@ -795,9 +1097,8 @@ const routes = [
 
   ["GET", "/api/live", false, (request, response) => sendJson(response, 200, publicLive(), PUBLIC_READ)],
   ["GET", "/api/schedule", false, (request, response) => {
-    const now = new Date().toISOString();
-    // Breaks are for the studio's automation, not the public programme guide.
-    const listings = db.schedule.filter((entry) => entry.end > now && entry.kind !== "break").map(({ items, ...entry }) => entry);
+    // Videos and program hosts' details stay in the studio.
+    const listings = guideEntries(Date.now()).map(({ items, host, ...entry }) => entry);
     sendJson(response, 200, scheduleView(listings).slice(0, 50), PUBLIC_READ);
   }],
 
@@ -965,14 +1266,123 @@ const routes = [
   }],
   ["PUT", /^\/api\/studio\/schedule\/([\w-]+)$/, true, async (request, response, { params }) => {
     const index = findIndex(db.schedule, params[0], "Schedule entry");
+    const previousToken = db.schedule[index].host?.token;
     db.schedule[index] = { id: params[0], ...scheduleInput(await readJson(request), params[0]) };
+    // A new host email (or no longer a program) shuts the previous host out.
+    if (previousToken && db.schedule[index].host?.token !== previousToken) endHostAccess(previousToken);
     await saveDb();
+    await pruneProgramMedia();
     sendJson(response, 200, db.schedule[index]);
   }],
   ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)$/, true, async (request, response, { params }) => {
-    db.schedule.splice(findIndex(db.schedule, params[0], "Schedule entry"), 1);
+    const [entry] = db.schedule.splice(findIndex(db.schedule, params[0], "Schedule entry"), 1);
+    if (entry.host) endHostAccess(entry.host.token);
     await saveDb();
+    await pruneProgramMedia();
     sendJson(response, 200, { ok: true });
+  }],
+  // Emails the program's host their upload link.
+  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/invite$/, true, async (request, response, { params }) => {
+    const entry = programEntry(params[0]);
+    if (!mailer.configured) throw new HttpError(503, "Email isn't set up on the server yet (the SMTP settings), so the invite can't be sent. Copy the link and send it yourself.");
+    try {
+      await mailer.send({ to: entry.host.email, ...inviteEmail({ title: entry.title, link: hostLink(request, entry.host.token), schedule: airingSummary(entry) }) });
+    } catch (error) {
+      console.error("Invite email failed:", error);
+      throw new HttpError(502, `The invite email couldn't be sent: ${error.message}`);
+    }
+    entry.host.invitedAt = new Date().toISOString();
+    await saveDb();
+    sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
+  }],
+  // A new link for the host; the old one stops working and they are signed out.
+  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/new-link$/, true, async (request, response, { params }) => {
+    const entry = programEntry(params[0]);
+    endHostAccess(entry.host.token);
+    entry.host = { ...entry.host, token: randomBytes(24).toString("base64url"), invitedAt: null };
+    await saveDb();
+    sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
+  }],
+  // The studio can take a host's file off at any time, even close to air.
+  ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)\/file$/, true, async (request, response, { params }) => {
+    const entry = programEntry(params[0]);
+    await clearProgramFile(entry);
+    playout.refresh();
+    sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
+  }],
+
+  // ----- the program host's page (signed in with an emailed code, not a studio login) -----
+  ["GET", /^\/api\/host\/([\w-]{16,64})$/, false, (request, response, { params }) => {
+    const entry = hostEntry(params[0]);
+    const signedIn = Boolean(hostSession(request, params[0]));
+    sendJson(response, 200, { title: entry.title, email: maskEmail(entry.host.email), signedIn, program: signedIn ? hostView(entry) : null });
+  }],
+  ["POST", /^\/api\/host\/([\w-]{16,64})\/code$/, false, async (request, response, { params }) => {
+    const entry = hostEntry(params[0]);
+    await sendHostCode(entry);
+    sendJson(response, 200, { sentTo: maskEmail(entry.host.email), minutes: hostCodeTtlMs / 60000 });
+  }],
+  ["POST", /^\/api\/host\/([\w-]{16,64})\/verify$/, false, async (request, response, { params }) => {
+    const entry = hostEntry(params[0]);
+    verifyHostCode(params[0], (await readJson(request)).code);
+    const id = randomBytes(32).toString("base64url");
+    hostSessions.set(id, { token: params[0], expiresAt: Date.now() + hostSessionTtlMs });
+    sendJson(response, 200, { title: entry.title, email: maskEmail(entry.host.email), signedIn: true, program: hostView(entry) }, { "Set-Cookie": hostCookieHeader(id, hostSessionTtlMs / 1000) });
+  }],
+  ["POST", /^\/api\/host\/([\w-]{16,64})\/logout$/, false, (request, response) => {
+    hostSessions.delete(parseCookies(request.headers.cookie)[hostCookie]);
+    sendJson(response, 200, { ok: true }, { "Set-Cookie": hostCookieHeader("", 0) });
+  }],
+  ["GET", /^\/api\/host\/([\w-]{16,64})\/file$/, false, async (request, response, { params }) => {
+    const file = requireHost(request, params[0]).items?.[0];
+    const media = file && db.media.find((item) => item.id === file.mediaId);
+    if (!media) throw new HttpError(404, "There's no program uploaded");
+    await mediaStore.serve(request, response, media);
+  }],
+  ["POST", /^\/api\/host\/([\w-]{16,64})\/file$/, false, async (request, response, { params }) => {
+    const entry = requireHost(request, params[0]);
+    if (entry.items?.length) throw new HttpError(409, "Remove your current program before uploading a new one.");
+    const air = nextAiring(entry);
+    if (!air) throw new HttpError(409, "There are no more airings of this program scheduled.");
+    if (Date.now() >= Date.parse(air.start) - programLockMs) throw new HttpError(409, lockMessage());
+    const lengthMinutes = (Date.parse(entry.end) - Date.parse(entry.start)) / 60000;
+    const tooLong = (seconds) => seconds > lengthMinutes * 60 + 60
+      ? `Your video is ${Math.ceil(seconds / 60)} minutes long, but the program is ${Math.round(lengthMinutes)} minutes. Upload a shorter version.`
+      : null;
+    // The browser reads the video's length first, so a long one is turned away before it uploads.
+    const announced = tooLong(Number(request.headers["x-duration-seconds"]) || 0);
+    if (announced) throw new HttpError(400, announced);
+    if (programUploads.has(entry.id)) throw new HttpError(409, "An upload for this program is already in progress.");
+    programUploads.add(entry.id);
+    let media;
+    try {
+      media = await mediaStore.upload(request);
+    } finally {
+      programUploads.delete(entry.id);
+    }
+    const current = db.schedule.find((item) => item.id === entry.id);
+    const problem = current?.kind !== "program" || current.host?.token !== params[0] ? "This program was changed while you were uploading. Reload the page."
+      : current.items?.length ? "Remove your current program before uploading a new one."
+        : tooLong(media.durationSeconds);
+    if (problem) {
+      await mediaStore.remove(media);
+      throw new HttpError(409, problem);
+    }
+    db.media.push({ ...media, programId: current.id });
+    current.items = [{
+      id: randomUUID(), title: current.title, url: null, mediaId: media.id, fileName: media.name,
+      durationMinutes: Math.round((media.durationSeconds / 60) * 100) / 100, uploadedAt: media.uploadedAt,
+    }];
+    current.updatedAt = new Date().toISOString();
+    await saveDb();
+    sendJson(response, 201, hostView(current));
+  }],
+  ["DELETE", /^\/api\/host\/([\w-]{16,64})\/file$/, false, async (request, response, { params }) => {
+    const entry = requireHost(request, params[0]);
+    if (!entry.items?.length) throw new HttpError(404, "There's no program to remove.");
+    if (hostView(entry).locked) throw new HttpError(409, lockMessage());
+    await clearProgramFile(entry);
+    sendJson(response, 200, hostView(entry));
   }],
 
   ["GET", "/api/studio/media", true, async (request, response) => sendJson(response, 200, await mediaList())],
