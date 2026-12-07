@@ -21,6 +21,11 @@ const encode = [
   "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
 ];
 
+// Every source is fitted into a standard 1280x720 frame (black bars if its shape differs). Some TV
+// decoders (Fire TV sticks) play the sound but show no picture for odd sizes like 1560x720, which
+// an outside encoder sending a wider picture would otherwise produce.
+const frame = "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30";
+
 // Where the logo goes, from the studio's Settings → Logo tab.
 // position: top-left | top-right | bottom-left | bottom-right; size: % of the video width;
 // opacity: 0-100; margin: % of the video width from the edges.
@@ -40,7 +45,7 @@ export function relayArgs(source, destination, logoSettings = DEFAULT_LOGO) {
       "-hide_banner", "-loglevel", "error", "-nostdin",
       "-rw_timeout", "10000000",
       "-i", source,
-      "-vf", "scale=-2:720,fps=30",
+      "-vf", frame,
       "-map", "0:v", "-map", "0:a?",
       ...encode, "-b:v", "3000k", "-maxrate", "3000k", "-bufsize", "6000k",
       "-f", "flv", destination,
@@ -55,7 +60,7 @@ export function relayArgs(source, destination, logoSettings = DEFAULT_LOGO) {
     "-loop", "1", "-framerate", "1", "-i", logo,
     "-filter_complex",
     `[1:v]scale=${width}:-1,format=rgba,colorchannelmixer=aa=${alpha}[logo];`
-      + `[0:v]scale=-2:720,fps=30[base];[base][logo]overlay=${overlayPosition(logoSettings)}:shortest=1:format=auto[v]`,
+      + `[0:v]${frame}[base];[base][logo]overlay=${overlayPosition(logoSettings)}:shortest=1:format=auto[v]`,
     "-map", "[v]", "-map", "0:a?",
     ...encode, "-b:v", "3000k", "-maxrate", "3000k", "-bufsize", "6000k",
     "-f", "flv", destination,
