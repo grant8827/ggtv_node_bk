@@ -49,6 +49,9 @@ const sessions = new Map();
 const loginFailures = new Map();
 const maxLoginFailures = 5;
 const loginLockMs = 15 * 60 * 1000;
+// Studio tabs an admin can give a staff member. Overview is open to everyone signed in;
+// Settings and Staff are admin-only.
+const STAFF_PAGES = ["live", "preview", "schedule", "playlists", "guests", "virtual"];
 
 // Program hosts sign in from their emailed link with a 6-digit code sent to the same address.
 const DAY_MS = 86400000;
@@ -130,6 +133,8 @@ function defaultDb() {
     restream: Object.fromEntries(Object.entries(PLATFORMS).map(([id, platform]) => [id, { serverUrl: platform.defaultServerUrl, streamKey: "" }])),
     // Guest invite links: { id, name, token, createdAt }. Anyone with the link can join as that guest.
     guests: [],
+    // Staff studio logins: { id, name, username, passwordHash, permissions, active, createdAt, lastLoginAt }.
+    staff: [],
     // Virtual studio: uploaded backgrounds and desks ({ id, kind, name, type, size, file, uploadedAt })
     // stored with the media files, and named presets ({ id, name, config, updatedAt }).
     studioAssets: [],
@@ -318,7 +323,7 @@ async function passwordMatches(password, encodedHash) {
   }
 }
 
-async function authenticatedUser(username, password) {
+async function adminUser(username, password) {
   if (!pool) return configuredCredentialsMatch(username, password) ? studioUser : null;
   const { rows } = await pool.query(
     "SELECT username, password_hash FROM users WHERE username = $1 AND is_active = true LIMIT 1",
@@ -328,6 +333,16 @@ async function authenticatedUser(username, password) {
   return user && await passwordMatches(password, user.password_hash) ? user.username : null;
 }
 
+// Admins sign in from the users table (or STUDIO_USERNAME/PASSWORD); staff from the studio's staff list.
+async function authenticatedUser(username, password) {
+  const admin = await adminUser(username, password);
+  if (admin) return { user: admin, role: "admin", staffId: null };
+  const staff = db.staff.find((member) => member.username === String(username).trim().toLowerCase());
+  if (!staff?.active || !(await passwordMatches(password, staff.passwordHash))) return null;
+  return { user: staff.username, role: "staff", staffId: staff.id };
+}
+
+// A staff member's access is read on every request, so changes and removals apply at once.
 function currentSession(request) {
   const token = parseCookies(request.headers.cookie)[sessionCookie];
   if (!token) return null;
@@ -337,7 +352,29 @@ function currentSession(request) {
     sessions.delete(token);
     return null;
   }
-  return { token, ...session };
+  if (session.role !== "staff") return { token, ...session, name: session.user, permissions: [...STAFF_PAGES] };
+  const staff = db.staff.find((member) => member.id === session.staffId);
+  if (!staff?.active) {
+    sessions.delete(token);
+    return null;
+  }
+  return { token, ...session, user: staff.username, name: staff.name, permissions: staff.permissions };
+}
+
+// access: true = anyone signed in, "admin" = admins only, a tab name or list = staff with one of those tabs.
+function allowed(session, access) {
+  if (!session) return false;
+  if (session.role === "admin" || access === true) return true;
+  if (access === "admin") return false;
+  return [access].flat().some((page) => session.permissions.includes(page));
+}
+
+function sessionView(session) {
+  return { user: session.user, name: session.name, role: session.role, permissions: session.permissions };
+}
+
+function endStaffSessions(staffId) {
+  for (const [token, session] of sessions) if (session.staffId === staffId) sessions.delete(token);
 }
 
 async function login(request, response) {
@@ -357,8 +394,47 @@ async function login(request, response) {
 
   loginFailures.delete(ip);
   const token = randomBytes(32).toString("base64url");
-  sessions.set(token, { user, expiresAt: Date.now() + sessionTtlMs });
-  sendJson(response, 200, { user }, { "Set-Cookie": cookieHeader(token, sessionTtlMs / 1000) });
+  sessions.set(token, { ...user, expiresAt: Date.now() + sessionTtlMs });
+  const staff = user.staffId && db.staff.find((member) => member.id === user.staffId);
+  if (staff) {
+    staff.lastLoginAt = new Date().toISOString();
+    await saveDb();
+  }
+  const session = currentSession({ headers: { cookie: `${sessionCookie}=${token}` } });
+  sendJson(response, 200, sessionView(session), { "Set-Cookie": cookieHeader(token, sessionTtlMs / 1000) });
+}
+
+// ---------- staff ----------
+
+function staffView({ passwordHash, ...member }) {
+  return member;
+}
+
+async function usernameTaken(username, exceptId) {
+  if (username === studioUser.toLowerCase()) return true;
+  if (db.staff.some((member) => member.username === username && member.id !== exceptId)) return true;
+  if (!pool) return false;
+  const { rows } = await pool.query("SELECT 1 FROM users WHERE lower(username) = $1 LIMIT 1", [username]);
+  return rows.length > 0;
+}
+
+// Validates a staff form. The password is optional when editing (blank keeps the current one).
+async function staffInput(body, existing) {
+  const name = text(body.name, "Name", { min: 1, max: 80 });
+  const username = text(body.username, "Username", { min: 3, max: 40 }).toLowerCase();
+  if (!/^[a-z0-9._-]+$/.test(username)) throw new HttpError(400, "Username can use letters, numbers, dots, dashes and underscores only");
+  if (await usernameTaken(username, existing?.id)) throw new HttpError(409, "That username is already in use");
+  if (!Array.isArray(body.permissions)) throw new HttpError(400, "Choose the tabs this person can use");
+  const permissions = STAFF_PAGES.filter((page) => body.permissions.includes(page));
+  const password = typeof body.password === "string" ? body.password : "";
+  if (password && (password.length < 8 || password.length > 200)) throw new HttpError(400, "Password must be 8 to 200 characters");
+  return {
+    name,
+    username,
+    permissions,
+    active: body.active !== false,
+    ...(password ? { passwordHash: await hashPassword(password) } : {}),
+  };
 }
 
 // ---------- views ----------
@@ -1093,7 +1169,7 @@ const routes = [
     if (session) sessions.delete(session.token);
     sendJson(response, 200, { ok: true }, { "Set-Cookie": cookieHeader("", 0) });
   }],
-  ["GET", "/api/auth/session", true, (request, response, { session }) => sendJson(response, 200, { user: session.user })],
+  ["GET", "/api/auth/session", true, (request, response, { session }) => sendJson(response, 200, sessionView(session))],
 
   ["GET", "/api/live", false, (request, response) => sendJson(response, 200, publicLive(), PUBLIC_READ)],
   ["GET", "/api/schedule", false, (request, response) => {
@@ -1105,8 +1181,13 @@ const routes = [
   ["POST", "/api/hooks/srs/on_publish", false, (request, response) => srsHook(request, response, "publish")],
   ["POST", "/api/hooks/srs/on_unpublish", false, (request, response) => srsHook(request, response, "unpublish")],
 
-  ["GET", "/api/studio/live", true, (request, response) => sendJson(response, 200, studioLive())],
-  ["POST", "/api/studio/live/start", true, async (request, response) => {
+  ["GET", "/api/studio/live", true, (request, response, { session }) => {
+    // The encoder's stream key is only for people who can go live.
+    const live = studioLive();
+    if (!allowed(session, "live")) delete live.streamKey;
+    sendJson(response, 200, live);
+  }],
+  ["POST", "/api/studio/live/start", "live", async (request, response) => {
     const body = await readJson(request);
     db.live.title = text(body.title, "Broadcast title", { min: 1, max: 120 });
     db.live.description = text(body.description, "Description", { max: 500 });
@@ -1117,7 +1198,7 @@ const routes = [
     channelOutput.refresh();
     sendJson(response, 200, studioLive());
   }],
-  ["POST", "/api/studio/live/stop", true, async (request, response) => {
+  ["POST", "/api/studio/live/stop", "live", async (request, response) => {
     db.live.isLive = false;
     db.live.startedAt = null;
     await saveDb();
@@ -1125,8 +1206,8 @@ const routes = [
     channelOutput.refresh();
     sendJson(response, 200, studioLive());
   }],
-  ["GET", "/api/studio/settings", true, (request, response) => sendJson(response, 200, settingsView())],
-  ["PUT", "/api/studio/settings", true, async (request, response) => {
+  ["GET", "/api/studio/settings", "admin", (request, response) => sendJson(response, 200, settingsView())],
+  ["PUT", "/api/studio/settings", "admin", async (request, response) => {
     const body = await readJson(request);
     const hlsBaseUrl = urlSetting(body.hlsBaseUrl, "Playback URL", /^https?:\/\/[^\s/]+\S*$/i, "http:// or https://");
     const rtmpIngestUrl = urlSetting(body.rtmpIngestUrl, "Encoder server URL", /^rtmps?:\/\/[^\s/]+\S*$/i, "rtmp:// or rtmps://");
@@ -1142,7 +1223,7 @@ const routes = [
     await saveDb();
     sendJson(response, 200, settingsView());
   }],
-  ["PUT", "/api/studio/settings/logo", true, async (request, response) => {
+  ["PUT", "/api/studio/settings/logo", "admin", async (request, response) => {
     const body = await readJson(request);
     const positions = ["top-left", "top-right", "bottom-left", "bottom-right"];
     if (!positions.includes(body.position)) throw new HttpError(400, "Choose a corner for the logo");
@@ -1162,13 +1243,13 @@ const routes = [
     channelOutput.refresh();
     sendJson(response, 200, settingsView());
   }],
-  ["POST", "/api/studio/live/key", true, async (request, response) => {
+  ["POST", "/api/studio/live/key", "admin", async (request, response) => {
     db.live.streamKey = randomBytes(12).toString("hex");
     await saveDb();
     sendJson(response, 200, studioLive());
   }],
 
-  ["PUT", /^\/api\/studio\/restream\/(\w+)$/, true, async (request, response, { params }) => {
+  ["PUT", /^\/api\/studio\/restream\/(\w+)$/, "admin", async (request, response, { params }) => {
     const id = restreamPlatform(params[0]);
     const body = await readJson(request);
     const serverUrl = text(body.serverUrl, "Server URL", { min: 1, max: 300 });
@@ -1180,20 +1261,20 @@ const routes = [
     await saveDb();
     sendJson(response, 200, studioLive());
   }],
-  ["POST", /^\/api\/studio\/restream\/(\w+)\/start$/, true, (request, response, { params }) => {
+  ["POST", /^\/api\/studio\/restream\/(\w+)\/start$/, "live", (request, response, { params }) => {
     const id = restreamPlatform(params[0]);
     const settings = db.restream[id];
     if (!settings.streamKey) throw new HttpError(400, `Add your ${PLATFORMS[id].name} stream key in settings first`);
     restreams.start(id, settings);
     sendJson(response, 200, studioLive());
   }],
-  ["POST", /^\/api\/studio\/restream\/(\w+)\/stop$/, true, (request, response, { params }) => {
+  ["POST", /^\/api\/studio\/restream\/(\w+)\/stop$/, "live", (request, response, { params }) => {
     restreams.stop(restreamPlatform(params[0]));
     sendJson(response, 200, studioLive());
   }],
 
   ["GET", "/api/studio/assets", true, (request, response) => sendJson(response, 200, db.studioAssets.map(assetView))],
-  ["POST", "/api/studio/assets", true, async (request, response) => {
+  ["POST", "/api/studio/assets", "virtual", async (request, response) => {
     const kind = new URL(request.url, "http://localhost").searchParams.get("kind");
     if (!ASSET_TYPES[kind]) throw new HttpError(400, "Choose whether this is a background or a desk");
     if (db.studioAssets.filter((asset) => asset.kind === kind).length >= 60) throw new HttpError(400, `Delete some ${kind}s first (60 at most)`);
@@ -1206,7 +1287,7 @@ const routes = [
   ["GET", /^\/api\/studio\/assets\/([\w-]+)\/file$/, true, async (request, response, { params }) => {
     await mediaStore.serve(request, response, db.studioAssets[findIndex(db.studioAssets, params[0], "Image")]);
   }],
-  ["DELETE", /^\/api\/studio\/assets\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/assets\/([\w-]+)$/, "virtual", async (request, response, { params }) => {
     const index = findIndex(db.studioAssets, params[0], "Image");
     const users = db.studioPresets.filter((preset) => JSON.stringify(preset.config).includes(params[0])).map((preset) => preset.name);
     if (users.length) throw new HttpError(409, `This image is used by the preset${users.length > 1 ? "s" : ""}: ${users.join(", ")}`);
@@ -1217,34 +1298,34 @@ const routes = [
   }],
 
   ["GET", "/api/studio/presets", true, (request, response) => sendJson(response, 200, db.studioPresets)],
-  ["POST", "/api/studio/presets", true, async (request, response) => {
+  ["POST", "/api/studio/presets", "virtual", async (request, response) => {
     if (db.studioPresets.length >= 50) throw new HttpError(400, "Delete some presets first (50 at most)");
     const preset = { id: randomUUID(), ...presetInput(await readJson(request)), updatedAt: new Date().toISOString() };
     db.studioPresets.push(preset);
     await saveDb();
     sendJson(response, 201, preset);
   }],
-  ["PUT", /^\/api\/studio\/presets\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["PUT", /^\/api\/studio\/presets\/([\w-]+)$/, "virtual", async (request, response, { params }) => {
     const index = findIndex(db.studioPresets, params[0], "Preset");
     db.studioPresets[index] = { id: params[0], ...presetInput(await readJson(request)), updatedAt: new Date().toISOString() };
     await saveDb();
     sendJson(response, 200, db.studioPresets[index]);
   }],
-  ["DELETE", /^\/api\/studio\/presets\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/presets\/([\w-]+)$/, "virtual", async (request, response, { params }) => {
     db.studioPresets.splice(findIndex(db.studioPresets, params[0], "Preset"), 1);
     await saveDb();
     sendJson(response, 200, { ok: true });
   }],
 
-  ["GET", "/api/studio/guests", true, (request, response) => sendJson(response, 200, guestInvites())],
-  ["POST", "/api/studio/guests", true, async (request, response) => {
+  ["GET", "/api/studio/guests", ["guests", "live"], (request, response) => sendJson(response, 200, guestInvites())],
+  ["POST", "/api/studio/guests", "guests", async (request, response) => {
     const body = await readJson(request);
     if (db.guests.length >= 50) throw new HttpError(400, "Delete some old invites first (50 at most)");
     db.guests.push({ id: randomUUID(), name: text(body.name, "Guest name", { min: 1, max: 60 }), token: randomBytes(18).toString("base64url"), createdAt: new Date().toISOString() });
     await saveDb();
     sendJson(response, 201, guestInvites());
   }],
-  ["DELETE", /^\/api\/studio\/guests\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/guests\/([\w-]+)$/, "guests", async (request, response, { params }) => {
     db.guests.splice(findIndex(db.guests, params[0], "Invite"), 1);
     await saveDb();
     guestRoom.revoke(params[0]);
@@ -1258,13 +1339,13 @@ const routes = [
   }],
 
   ["GET", "/api/studio/schedule", true, (request, response) => sendJson(response, 200, scheduleView(db.schedule, { withOccurrences: true }))],
-  ["POST", "/api/studio/schedule", true, async (request, response) => {
+  ["POST", "/api/studio/schedule", "schedule", async (request, response) => {
     const entry = { id: randomUUID(), ...scheduleInput(await readJson(request)) };
     db.schedule.push(entry);
     await saveDb();
     sendJson(response, 201, entry);
   }],
-  ["PUT", /^\/api\/studio\/schedule\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["PUT", /^\/api\/studio\/schedule\/([\w-]+)$/, "schedule", async (request, response, { params }) => {
     const index = findIndex(db.schedule, params[0], "Schedule entry");
     const previousToken = db.schedule[index].host?.token;
     db.schedule[index] = { id: params[0], ...scheduleInput(await readJson(request), params[0]) };
@@ -1274,7 +1355,7 @@ const routes = [
     await pruneProgramMedia();
     sendJson(response, 200, db.schedule[index]);
   }],
-  ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)$/, "schedule", async (request, response, { params }) => {
     const [entry] = db.schedule.splice(findIndex(db.schedule, params[0], "Schedule entry"), 1);
     if (entry.host) endHostAccess(entry.host.token);
     await saveDb();
@@ -1282,7 +1363,7 @@ const routes = [
     sendJson(response, 200, { ok: true });
   }],
   // Emails the program's host their upload link.
-  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/invite$/, true, async (request, response, { params }) => {
+  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/invite$/, "schedule", async (request, response, { params }) => {
     const entry = programEntry(params[0]);
     if (!mailer.configured) throw new HttpError(503, "Email isn't set up on the server yet (the SMTP settings), so the invite can't be sent. Copy the link and send it yourself.");
     try {
@@ -1296,7 +1377,7 @@ const routes = [
     sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
   }],
   // A new link for the host; the old one stops working and they are signed out.
-  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/new-link$/, true, async (request, response, { params }) => {
+  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/new-link$/, "schedule", async (request, response, { params }) => {
     const entry = programEntry(params[0]);
     endHostAccess(entry.host.token);
     entry.host = { ...entry.host, token: randomBytes(24).toString("base64url"), invitedAt: null };
@@ -1304,7 +1385,7 @@ const routes = [
     sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
   }],
   // The studio can take a host's file off at any time, even close to air.
-  ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)\/file$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)\/file$/, "schedule", async (request, response, { params }) => {
     const entry = programEntry(params[0]);
     await clearProgramFile(entry);
     playout.refresh();
@@ -1386,7 +1467,7 @@ const routes = [
   }],
 
   ["GET", "/api/studio/media", true, async (request, response) => sendJson(response, 200, await mediaList())],
-  ["POST", "/api/studio/media", true, async (request, response) => {
+  ["POST", "/api/studio/media", ["playlists", "schedule"], async (request, response) => {
     const media = await mediaStore.upload(request);
     db.media.push(media);
     await saveDb();
@@ -1395,7 +1476,7 @@ const routes = [
   ["GET", /^\/api\/studio\/media\/([\w-]+)\/file$/, true, async (request, response, { params }) => {
     await mediaStore.serve(request, response, db.media[findIndex(db.media, params[0], "Video")]);
   }],
-  ["DELETE", /^\/api\/studio\/media\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/media\/([\w-]+)$/, "playlists", async (request, response, { params }) => {
     const index = findIndex(db.media, params[0], "Video");
     const users = mediaUsers(params[0]);
     if (users.length) throw new HttpError(409, `This video is used in: ${users.join(", ")}`);
@@ -1406,7 +1487,7 @@ const routes = [
   }],
 
   ["GET", "/api/studio/channel", true, (request, response) => sendJson(response, 200, db.channel)],
-  ["PUT", "/api/studio/channel", true, async (request, response) => {
+  ["PUT", "/api/studio/channel", "schedule", async (request, response) => {
     const body = await readJson(request);
     const fillPlaylistId = typeof body.fillPlaylistId === "string" ? body.fillPlaylistId : "";
     if (fillPlaylistId && !db.playlists.some((playlist) => playlist.id === fillPlaylistId)) throw new HttpError(400, "That playlist doesn't exist");
@@ -1417,19 +1498,19 @@ const routes = [
   }],
 
   ["GET", "/api/studio/playlists", true, (request, response) => sendJson(response, 200, db.playlists)],
-  ["POST", "/api/studio/playlists", true, async (request, response) => {
+  ["POST", "/api/studio/playlists", "playlists", async (request, response) => {
     const playlist = { id: randomUUID(), ...playlistInput(await readJson(request)), updatedAt: new Date().toISOString() };
     db.playlists.push(playlist);
     await saveDb();
     sendJson(response, 201, playlist);
   }],
-  ["PUT", /^\/api\/studio\/playlists\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["PUT", /^\/api\/studio\/playlists\/([\w-]+)$/, "playlists", async (request, response, { params }) => {
     const index = findIndex(db.playlists, params[0], "Playlist");
     db.playlists[index] = { id: params[0], ...playlistInput(await readJson(request)), updatedAt: new Date().toISOString() };
     await saveDb();
     sendJson(response, 200, db.playlists[index]);
   }],
-  ["DELETE", /^\/api\/studio\/playlists\/([\w-]+)$/, true, async (request, response, { params }) => {
+  ["DELETE", /^\/api\/studio\/playlists\/([\w-]+)$/, "playlists", async (request, response, { params }) => {
     const index = findIndex(db.playlists, params[0], "Playlist");
     if (db.schedule.some((entry) => entry.playlistId === params[0])) {
       throw new HttpError(409, "This playlist is used in the schedule. Remove those slots first.");
@@ -1441,15 +1522,44 @@ const routes = [
     await saveDb();
     sendJson(response, 200, { ok: true });
   }],
+
+  ["GET", "/api/studio/staff", "admin", (request, response) => sendJson(response, 200, db.staff.map(staffView))],
+  ["POST", "/api/studio/staff", "admin", async (request, response) => {
+    const body = await readJson(request);
+    const member = { id: randomUUID(), createdAt: new Date().toISOString(), lastLoginAt: null };
+    Object.assign(member, await staffInput(body, null));
+    if (!member.passwordHash) throw new HttpError(400, "Set a password for the new staff member");
+    db.staff.push(member);
+    await saveDb();
+    sendJson(response, 201, staffView(member));
+  }],
+  ["PUT", /^\/api\/studio\/staff\/([\w-]+)$/, "admin", async (request, response, { params }) => {
+    const member = db.staff.find((entry) => entry.id === params[0]);
+    if (!member) throw new HttpError(404, "Staff member not found");
+    const changes = await staffInput(await readJson(request), member);
+    Object.assign(member, changes);
+    // A new password or a disabled account signs them out everywhere.
+    if (changes.passwordHash || !member.active) endStaffSessions(member.id);
+    await saveDb();
+    sendJson(response, 200, staffView(member));
+  }],
+  ["DELETE", /^\/api\/studio\/staff\/([\w-]+)$/, "admin", async (request, response, { params }) => {
+    const index = db.staff.findIndex((entry) => entry.id === params[0]);
+    if (index < 0) throw new HttpError(404, "Staff member not found");
+    const [member] = db.staff.splice(index, 1);
+    endStaffSessions(member.id);
+    await saveDb();
+    sendJson(response, 200, { ok: true });
+  }],
 ];
 
 function matchRoute(method, pathname) {
   let pathExists = false;
-  for (const [routeMethod, pattern, requiresAuth, handler] of routes) {
+  for (const [routeMethod, pattern, access, handler] of routes) {
     const match = typeof pattern === "string" ? (pattern === pathname ? [] : null) : pathname.match(pattern)?.slice(1);
     if (!match) continue;
     pathExists = true;
-    if (routeMethod === method) return { requiresAuth, handler, params: match };
+    if (routeMethod === method) return { access, handler, params: match };
   }
   return pathExists ? "method" : null;
 }
@@ -1471,7 +1581,8 @@ const server = createServer(async (request, response) => {
     }
 
     const session = currentSession(request);
-    if (route.requiresAuth && !session) throw new HttpError(401, "Sign in to the studio to continue");
+    if (route.access && !session) throw new HttpError(401, "Sign in to the studio to continue");
+    if (route.access && !allowed(session, route.access)) throw new HttpError(403, "Your staff account doesn't have access to this. Ask an admin.");
     await route.handler(request, response, { params: route.params, session });
   } catch (error) {
     if (error instanceof HttpError) {
@@ -1486,9 +1597,10 @@ const server = createServer(async (request, response) => {
 // The browser switcher streams its program output here; it publishes as the live encoder.
 // Studio WebSockets carry the session cookie, which browsers also send on cross-site handshakes,
 // so they must come from our own origin.
-function authorizeStudioSocket(request) {
+function authorizeStudioSocket(request, access) {
   const session = currentSession(request);
   if (!session) return "401 Unauthorized";
+  if (!allowed(session, access)) return "403 Forbidden";
   let originHost = null;
   try {
     originHost = new URL(request.headers.origin).host;
@@ -1502,7 +1614,7 @@ function authorizeStudioSocket(request) {
 
 const switcherOutput = attachSwitcherOutput(server, {
   path: "/api/studio/switcher/output",
-  authorize: authorizeStudioSocket,
+  authorize: (request) => authorizeStudioSocket(request, "live"),
   publishUrl: () => `${playoutRtmpUrl}/${db.live.streamName}?key=${db.live.streamKey}`,
   ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
 });
@@ -1510,7 +1622,7 @@ const switcherOutput = attachSwitcherOutput(server, {
 const guestRoom = attachGuestRoom(server, {
   studioPath: "/api/studio/guests/signal",
   guestPath: "/api/guest/signal",
-  authorizeStudio: authorizeStudioSocket,
+  authorizeStudio: (request) => authorizeStudioSocket(request, ["live", "guests"]),
   findInvite,
   iceServers,
 });
