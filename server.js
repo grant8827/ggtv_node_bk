@@ -815,19 +815,23 @@ function scheduleInput(body, ignoreId) {
     end = isoDate(body.end, "End time");
     if (end <= start) throw new HttpError(400, "End time must be after the start time");
     if (kind === "program") {
-      // A program airs once or on a repeat (once on each of those days), and its host uploads
-      // one file for each airing.
+      // A program airs once or on a repeat (once on each of those days), with one file for each
+      // airing: uploaded by its host from an emailed link, or added in the studio.
       repeat = repeatInput({ ...body.repeat, everyMinutes: 0 });
       if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, "The end date is before the first airing");
-      const email = hostEmailInput(body.hostEmail);
+      const programSource = body.programSource === "studio" ? "studio" : "host";
       const previous = existing?.kind === "program" ? existing : null;
-      // A new email address gets a new link, so the previous host can't upload any more.
-      const host = previous?.host && previous.host.email.toLowerCase() === email.toLowerCase()
-        ? { ...previous.host, email }
-        : { email, token: randomBytes(24).toString("base64url"), invitedAt: null };
+      let host = null;
+      if (programSource === "host") {
+        const email = hostEmailInput(body.hostEmail);
+        // A new email address gets a new link, so the previous host can't upload any more.
+        host = previous?.host && previous.host.email.toLowerCase() === email.toLowerCase()
+          ? { ...previous.host, email }
+          : { email, token: randomBytes(24).toString("base64url"), invitedAt: null };
+      }
       const timeZone = typeof body.timeZone === "string" && validTimeZone(body.timeZone) ? body.timeZone : repeat?.timeZone ?? "UTC";
       items = previous?.items ?? [];
-      program = { host, timeZone };
+      program = { programSource, host, timeZone };
     } else if (kind === "playlist" && body.source === "videos") {
       // Videos picked for this slot alone (links or uploads), looping until the slot ends.
       items = itemsInput(body.items, 200);
@@ -927,9 +931,10 @@ async function mediaList() {
 const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const programUploads = new Set();
 
-function programEntry(id) {
+function programEntry(id, { needsHost = false } = {}) {
   const entry = db.schedule[findIndex(db.schedule, id, "Schedule entry")];
   if (entry.kind !== "program") throw new HttpError(400, "Only programs have a host");
+  if (needsHost && !entry.host) throw new HttpError(400, "This program's video is added in the studio, so it has no host. Switch it to host uploads first.");
   return entry;
 }
 
@@ -1364,7 +1369,7 @@ const routes = [
   }],
   // Emails the program's host their upload link.
   ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/invite$/, "schedule", async (request, response, { params }) => {
-    const entry = programEntry(params[0]);
+    const entry = programEntry(params[0], { needsHost: true });
     if (!mailer.configured) throw new HttpError(503, "Email isn't set up on the server yet (the SMTP settings), so the invite can't be sent. Copy the link and send it yourself.");
     try {
       await mailer.send({ to: entry.host.email, ...inviteEmail({ title: entry.title, link: hostLink(request, entry.host.token), schedule: airingSummary(entry) }) });
@@ -1378,13 +1383,35 @@ const routes = [
   }],
   // A new link for the host; the old one stops working and they are signed out.
   ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/new-link$/, "schedule", async (request, response, { params }) => {
-    const entry = programEntry(params[0]);
+    const entry = programEntry(params[0], { needsHost: true });
     endHostAccess(entry.host.token);
     entry.host = { ...entry.host, token: randomBytes(24).toString("base64url"), invitedAt: null };
     await saveDb();
     sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
   }],
-  // The studio can take a host's file off at any time, even close to air.
+  // The studio adds a program's video from Server media (uploaded there first). Like a host's file,
+  // it is for the next airing and is cleared after it airs; the video stays in Server media.
+  ["POST", /^\/api\/studio\/schedule\/([\w-]+)\/file$/, "schedule", async (request, response, { params }) => {
+    const entry = programEntry(params[0]);
+    const body = await readJson(request);
+    const media = db.media.find((item) => item.id === body.mediaId && !item.programId);
+    if (!media) throw new HttpError(400, "Choose a video from Server media");
+    if (entry.items?.length) throw new HttpError(409, "Remove the program's current video before adding another.");
+    if (!nextAiring(entry)) throw new HttpError(409, "There are no more airings of this program scheduled.");
+    const lengthMinutes = (Date.parse(entry.end) - Date.parse(entry.start)) / 60000;
+    if (media.durationSeconds > lengthMinutes * 60 + 60) {
+      throw new HttpError(400, `That video is ${Math.ceil(media.durationSeconds / 60)} minutes long, but the program is ${Math.round(lengthMinutes)} minutes. Choose a shorter one.`);
+    }
+    entry.items = [{
+      id: randomUUID(), title: entry.title, url: null, mediaId: media.id, fileName: media.name,
+      durationMinutes: Math.round((media.durationSeconds / 60) * 100) / 100, uploadedAt: new Date().toISOString(), addedBy: "studio",
+    }];
+    entry.updatedAt = new Date().toISOString();
+    await saveDb();
+    playout.refresh();
+    sendJson(response, 200, scheduleView([entry], { withOccurrences: true })[0]);
+  }],
+  // The studio can take a program's file off at any time, even close to air.
   ["DELETE", /^\/api\/studio\/schedule\/([\w-]+)\/file$/, "schedule", async (request, response, { params }) => {
     const entry = programEntry(params[0]);
     await clearProgramFile(entry);
