@@ -625,9 +625,9 @@ const channelOutput = startChannelOutput({
   ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
 });
 
-// Pulls the studio's program output back out of SRS and sends it on to YouTube / Facebook.
+// Sends the channel feed on to YouTube / Facebook, so they carry the same logo as the website and apps.
 const restreams = startRestreams({
-  sourceUrl: () => `${playoutRtmpUrl}/${db.live.streamName}`,
+  sourceUrl: () => `${playoutRtmpUrl}/${channelStream}`,
   ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
 });
 
@@ -660,6 +660,26 @@ function iceServers() {
 function restreamPlatform(id) {
   if (!Object.hasOwn(PLATFORMS, id)) throw new HttpError(404, "Unknown platform");
   return id;
+}
+
+// Checks and stores the channel logo (Settings → Logo, or TAKE LOGO in Go Live), then redraws the feed.
+async function saveLogo(body) {
+  const positions = ["top-left", "top-right", "bottom-left", "bottom-right"];
+  if (!positions.includes(body.position)) throw new HttpError(400, "Choose a corner for the logo");
+  const number = (value, field, min, max) => {
+    const result = Number(value);
+    if (!Number.isFinite(result) || result < min || result > max) throw new HttpError(400, `${field} must be between ${min} and ${max}`);
+    return Math.round(result * 10) / 10;
+  };
+  db.settings.logo = {
+    enabled: body.enabled !== false,
+    position: body.position,
+    size: number(body.size, "Logo size", 5, 30),
+    opacity: number(body.opacity, "Logo opacity", 20, 100),
+    margin: number(body.margin, "Logo margin", 0, 10),
+  };
+  await saveDb();
+  channelOutput.refresh();
 }
 
 function settingsView() {
@@ -1229,24 +1249,14 @@ const routes = [
     sendJson(response, 200, settingsView());
   }],
   ["PUT", "/api/studio/settings/logo", "admin", async (request, response) => {
-    const body = await readJson(request);
-    const positions = ["top-left", "top-right", "bottom-left", "bottom-right"];
-    if (!positions.includes(body.position)) throw new HttpError(400, "Choose a corner for the logo");
-    const number = (value, field, min, max) => {
-      const result = Number(value);
-      if (!Number.isFinite(result) || result < min || result > max) throw new HttpError(400, `${field} must be between ${min} and ${max}`);
-      return Math.round(result * 10) / 10;
-    };
-    db.settings.logo = {
-      enabled: body.enabled !== false,
-      position: body.position,
-      size: number(body.size, "Logo size", 5, 30),
-      opacity: number(body.opacity, "Logo opacity", 20, 100),
-      margin: number(body.margin, "Logo margin", 0, 10),
-    };
-    await saveDb();
-    channelOutput.refresh();
+    await saveLogo(await readJson(request));
     sendJson(response, 200, settingsView());
+  }],
+  // The same logo, for Go Live: TAKE LOGO and its corner menu change the Settings → Logo setup.
+  ["GET", "/api/studio/logo", true, (request, response) => sendJson(response, 200, db.settings.logo)],
+  ["PUT", "/api/studio/logo", "live", async (request, response) => {
+    await saveLogo({ ...db.settings.logo, ...(await readJson(request)) });
+    sendJson(response, 200, db.settings.logo);
   }],
   ["POST", "/api/studio/live/key", "admin", async (request, response) => {
     db.live.streamKey = randomBytes(12).toString("hex");

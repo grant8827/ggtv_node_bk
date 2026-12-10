@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 
-// Where the studio's program output can be sent on to, besides the GGTV channel itself.
+// Where the channel feed can be sent on to, besides the GGTV channel itself.
 export const PLATFORMS = {
   youtube: { name: "YouTube", defaultServerUrl: "rtmp://a.rtmp.youtube.com/live2" },
   facebook: { name: "Facebook", defaultServerUrl: "rtmps://live-api-s.facebook.com:443/rtmp/" },
 };
 
-const retryDelayMs = 5000;
+// The channel feed restarts for a moment when its source or logo changes; pick it back up quickly.
+const retryDelayMs = 2000;
 // ffmpeg prints nothing while it is happily copying, so a process that has stayed up this long counts as live.
 const liveAfterMs = 5000;
 
@@ -16,7 +17,7 @@ function ffmpegArgs(source, destination) {
     // Give up on a stalled input or output after 10s instead of hanging; the loop below retries.
     "-rw_timeout", "10000000",
     "-i", source,
-    // The studio output is already H.264/AAC with 2s keyframes, which both platforms accept.
+    // The channel feed is already H.264/AAC with 2s keyframes, which both platforms accept.
     "-c", "copy",
     "-f", "flv", destination,
   ];
@@ -24,7 +25,7 @@ function ffmpegArgs(source, destination) {
 
 const OFF = { state: "off", error: null, startedAt: null };
 
-// Copies the studio's program stream from SRS to YouTube / Facebook, one ffmpeg process per platform.
+// Copies the channel feed (with its logo) from SRS to YouTube / Facebook, one ffmpeg process per platform.
 // While a platform is on, a dropped connection (or no studio output yet) is retried until it is turned off.
 export function startRestreams({ sourceUrl, ffmpegPath = "ffmpeg" }) {
   const jobs = new Map();
