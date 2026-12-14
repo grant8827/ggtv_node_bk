@@ -678,16 +678,54 @@ function guideEntries(nowMs, { ends = true } = {}) {
     .sort((a, b) => a.start.localeCompare(b.start));
 }
 
+// What the website and apps say is on. The TV apps bring up their info bar whenever this changes, so
+// it stays the same all through a break (however many videos it has): viewers see only the countdown
+// and the ads. It is also held just before and after a break, because the apps check every 10 to 15
+// seconds and the picture reaches them a little late, so a change then would show over the ads.
+const holdBeforeBreakMs = 30000;
+const holdAfterBreakMs = 20000;
+let shownNow = null;
+let lastBreakMs = 0;
+
+function updateShownNow() {
+  const run = playout.status();
+  if (db.live.isLive || !["playing", "starting"].includes(run.state)) {
+    shownNow = null;
+    return;
+  }
+  const nowMs = Date.now();
+  if (run.kind === "break") {
+    lastBreakMs = nowMs;
+    // When each video after the break starts depends on the break, so no times are promised.
+    shownNow = shownNow
+      ? { ...shownNow, upcoming: shownNow.upcoming.map((item) => ({ ...item, start: null })) }
+      : { slotTitle: "GGTV", itemTitle: null, nextItemTitle: null, upcoming: [] };
+    return;
+  }
+  // Between two programmes nothing has a title yet: keep the last one until the next is on.
+  if (shownNow && run.state === "starting") return;
+  // A scheduled show takes over from the playlist, so its videos after that start aren't coming up.
+  const now = new Date(nowMs).toISOString();
+  const nextShow = guideEntries(nowMs, { ends: false }).find((entry) => entry.start > now)?.start;
+  const upcoming = (run.upcoming ?? []).filter((item) => !nextShow || (item.start && item.start < nextShow));
+  const next = { slotTitle: run.slotTitle, itemTitle: run.itemTitle, nextItemTitle: run.nextItemTitle, upcoming };
+  const sameProgramme = shownNow && shownNow.slotTitle === next.slotTitle && shownNow.itemTitle === next.itemTitle;
+  if (shownNow && !sameProgramme) {
+    const breakAt = nextBreakAt();
+    if (nowMs - lastBreakMs < holdAfterBreakMs || (shownNow.itemTitle && breakAt !== null && breakAt - nowMs < holdBeforeBreakMs)) return;
+  }
+  shownNow = next;
+}
+
+setInterval(updateShownNow, 1000);
+
 function publicLive() {
   const { isLive, title, description, startedAt, encoderConnected } = db.live;
   const run = playout.status();
   // "starting" is the few seconds while the next programme loads: still the playlist for viewers, so
   // the apps don't flash OFF AIR between programmes.
   const source = isLive ? "live" : run.state === "playing" || run.state === "starting" ? "playlist" : "off";
-  // A scheduled show takes over from the playlist, so its videos after that start aren't coming up.
-  const now = new Date().toISOString();
-  const nextShow = guideEntries(Date.now(), { ends: false }).find((entry) => entry.start > now)?.start;
-  const upcoming = (run.upcoming ?? []).filter((item) => !nextShow || (item.start && item.start < nextShow));
+  if (source === "playlist" && !shownNow) updateShownNow();
   return {
     isLive,
     source,
@@ -695,7 +733,7 @@ function publicLive() {
     description,
     startedAt,
     encoderConnected,
-    nowPlaying: source === "playlist" ? { slotTitle: run.slotTitle, itemTitle: run.itemTitle, nextItemTitle: run.nextItemTitle, upcoming } : null,
+    nowPlaying: source === "playlist" ? shownNow : null,
     // Every screen plays the channel feed, which carries the logo where the studio placed it.
     hlsUrl: `${hlsBaseUrl()}/${channelStream}.m3u8`,
   };

@@ -12,7 +12,7 @@ const quickRetryDelayMs = 2000;
 // Pause after the previous ffmpeg has exited, so SRS has released the stream.
 const handoverDelayMs = 1000;
 
-// The "BK:10" … "BK:01" countdown shown before a break: one image per second, played as a
+// The "AD:10" … "AD:01" countdown shown before a break: one image per second, played as a
 // 1 fps image sequence over the top-right of the picture. The last image is repeated because the
 // final frame of a sequence gets no screen time.
 const countdownSeconds = 10;
