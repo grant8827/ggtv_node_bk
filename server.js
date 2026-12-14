@@ -140,6 +140,8 @@ function defaultDb() {
     // stored with the media files, and named presets ({ id, name, config, updatedAt }).
     studioAssets: [],
     studioPresets: [],
+    // Scrambles viewers' IP addresses for the analytics, so the addresses themselves are never stored.
+    viewerSecret: randomBytes(32).toString("hex"),
   };
 }
 
@@ -198,7 +200,7 @@ function saveDb() {
 
 await saveDb();
 
-const viewers = await startViewers({ pool, dataDir });
+const viewers = await startViewers({ pool, dataDir, secret: db.viewerSecret });
 
 // ---------- http helpers ----------
 
@@ -1256,7 +1258,7 @@ const routes = [
     await saveDb();
     sendJson(response, 200, settingsView());
   }],
-  // Viewer analytics (Settings → Viewers). These include IP addresses, so they are for admins only.
+  // Viewer analytics (Settings → Viewers). For admins only.
   ["GET", "/api/studio/viewers/now", "admin", (request, response) => sendJson(response, 200, viewers.now())],
   ["GET", "/api/studio/viewers", "admin", async (request, response) => {
     const { searchParams } = new URL(request.url, "http://localhost");

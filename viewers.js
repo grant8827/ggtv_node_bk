@@ -1,8 +1,8 @@
 // Viewer analytics for Settings → Viewers. The website and every app ask GET /api/live every
 // 10-15 seconds while they are open, so those requests show who is watching, with no app update.
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { isIPv4, isIPv6 } from "node:net";
+import { isIP, isIPv4, isIPv6 } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "maxmind";
@@ -52,16 +52,45 @@ async function openLocations() {
   }
 }
 
-// Both stores keep sessions as { id, ip, userAgent, city, region, country, startedAt, lastSeenAt } (times in ms).
-function postgresStore(pool) {
-  const columns = `id, ip, user_agent AS "userAgent", city, region, country,
+// IP addresses are never stored. `viewer` is a scrambled code made from the address with the
+// server's secret key, which is enough to tell viewers apart.
+// Both stores keep sessions as { id, viewer, userAgent, city, region, country, startedAt, lastSeenAt } (times in ms).
+function postgresStore(pool, scramble) {
+  const columns = `id, viewer, user_agent AS "userAgent", city, region, country,
     (extract(epoch FROM started_at) * 1000)::float8 AS "startedAt", (extract(epoch FROM last_seen_at) * 1000)::float8 AS "lastSeenAt"`;
+
+  // The first version of this table stored addresses in an "ip" column. Replace them for good.
+  async function scrambleOldAddresses() {
+    const { rowCount } = await pool.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'viewer_sessions' AND column_name = 'ip'",
+    );
+    if (!rowCount) return;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("ALTER TABLE viewer_sessions RENAME COLUMN ip TO viewer");
+      const { rows } = await client.query("SELECT DISTINCT viewer FROM viewer_sessions");
+      const changes = rows.filter((row) => isIP(row.viewer)).map((row) => ({ ip: row.viewer, code: scramble(row.viewer) }));
+      await client.query(
+        `UPDATE viewer_sessions SET viewer = c.code
+         FROM jsonb_to_recordset($1::jsonb) AS c(ip text, code text) WHERE viewer_sessions.viewer = c.ip`,
+        [JSON.stringify(changes)],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   return {
     async init() {
       await pool.query(`
         CREATE TABLE IF NOT EXISTS viewer_sessions (
           id uuid PRIMARY KEY,
-          ip text NOT NULL,
+          viewer text NOT NULL,
           user_agent text NOT NULL,
           city text NOT NULL,
           region text NOT NULL,
@@ -70,13 +99,14 @@ function postgresStore(pool) {
           last_seen_at timestamptz NOT NULL
         )
       `);
+      await scrambleOldAddresses();
       await pool.query("CREATE INDEX IF NOT EXISTS viewer_sessions_last_seen ON viewer_sessions (last_seen_at)");
     },
     async save(sessions) {
       await pool.query(
-        `INSERT INTO viewer_sessions (id, ip, user_agent, city, region, country, started_at, last_seen_at)
-         SELECT id, ip, "userAgent", city, region, country, to_timestamp("startedAt" / 1000), to_timestamp("lastSeenAt" / 1000)
-         FROM jsonb_to_recordset($1::jsonb) AS s(id uuid, ip text, "userAgent" text, city text, region text, country text, "startedAt" float8, "lastSeenAt" float8)
+        `INSERT INTO viewer_sessions (id, viewer, user_agent, city, region, country, started_at, last_seen_at)
+         SELECT id, viewer, "userAgent", city, region, country, to_timestamp("startedAt" / 1000), to_timestamp("lastSeenAt" / 1000)
+         FROM jsonb_to_recordset($1::jsonb) AS s(id uuid, viewer text, "userAgent" text, city text, region text, country text, "startedAt" float8, "lastSeenAt" float8)
          ON CONFLICT (id) DO UPDATE SET last_seen_at = GREATEST(viewer_sessions.last_seen_at, EXCLUDED.last_seen_at)`,
         [JSON.stringify(sessions)],
       );
@@ -117,7 +147,7 @@ function fileStore(file) {
   };
 }
 
-const viewerKey = (session) => `${session.ip}\n${session.userAgent}`;
+const viewerKey = (session) => `${session.viewer}\n${session.userAgent}`;
 const minutesBetween = (start, end) => Math.max(0, end - start) / 60000;
 
 // Adds sessions up into rows ({ ...labels, viewers, minutes }), most viewers first.
@@ -173,17 +203,18 @@ function periodStart(days, timeZone, now) {
 }
 
 function sessionView(session) {
-  const { id, ip, city, region, country, startedAt, lastSeenAt } = session;
+  const { id, city, region, country, startedAt, lastSeenAt } = session;
   return {
-    id, ip, city, region, country,
+    id, city, region, country,
     device: describeDevice(session.userAgent),
     startedAt: new Date(startedAt).toISOString(),
     lastSeenAt: new Date(lastSeenAt).toISOString(),
   };
 }
 
-export async function startViewers({ pool, dataDir }) {
-  const store = pool ? postgresStore(pool) : fileStore(path.join(dataDir, "viewers.json"));
+export async function startViewers({ pool, dataDir, secret }) {
+  const scramble = (ip) => createHmac("sha256", secret).update(ip).digest("base64url");
+  const store = pool ? postgresStore(pool, scramble) : fileStore(path.join(dataDir, "viewers.json"));
   const locate = await openLocations();
   await store.init();
 
@@ -198,7 +229,8 @@ export async function startViewers({ pool, dataDir }) {
     if (!userAgent || BOTS.test(userAgent)) return;
     const ip = cleanIp(requestIp);
     const now = Date.now();
-    const key = viewerKey({ ip, userAgent });
+    const viewer = scramble(ip);
+    const key = viewerKey({ viewer, userAgent });
     const session = active.get(key);
     if (session && now - session.lastSeenAt <= GAP_MS) {
       session.lastSeenAt = now;
@@ -209,7 +241,7 @@ export async function startViewers({ pool, dataDir }) {
     // The viewer came back before the last session was saved: save it under its own id first.
     if (session?.dirty && session.polls > 1) ended.push(session);
     if (!session && active.size >= MAX_ACTIVE) return;
-    active.set(key, { id: randomUUID(), ip, userAgent, ...locate(ip), startedAt: now, lastSeenAt: now, polls: 1, dirty: true });
+    active.set(key, { id: randomUUID(), viewer, userAgent, ...locate(ip), startedAt: now, lastSeenAt: now, polls: 1, dirty: true });
   }
 
   let ended = [];
