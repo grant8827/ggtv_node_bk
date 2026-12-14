@@ -11,6 +11,7 @@ import { attachSwitcherOutput } from "./switcherOutput.js";
 import { createMediaStore } from "./media.js";
 import { PLATFORMS, startRestreams } from "./restream.js";
 import { attachGuestRoom } from "./guestRoom.js";
+import { attachChatRoom } from "./chatRoom.js";
 import { DEFAULT_LOGO, startChannelOutput } from "./channelOutput.js";
 import { FREQUENCIES, firstOverlap, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
 import { codeEmail, createMailer, inviteEmail } from "./mailer.js";
@@ -52,7 +53,7 @@ const maxLoginFailures = 5;
 const loginLockMs = 15 * 60 * 1000;
 // Studio tabs an admin can give a staff member. Overview is open to everyone signed in;
 // Settings and Staff are admin-only.
-const STAFF_PAGES = ["live", "preview", "schedule", "playlists", "guests", "virtual"];
+const STAFF_PAGES = ["live", "preview", "schedule", "playlists", "guests", "virtual", "chat"];
 
 // Program hosts sign in from their emailed link with a 6-digit code sent to the same address.
 const DAY_MS = 86400000;
@@ -140,6 +141,8 @@ function defaultDb() {
     // stored with the media files, and named presets ({ id, name, config, updatedAt }).
     studioAssets: [],
     studioPresets: [],
+    // Whether viewers can use the live chat. The messages themselves are never saved here.
+    chat: { open: false },
     // Scrambles viewers' IP addresses for the analytics, so the addresses themselves are never stored.
     viewerSecret: randomBytes(32).toString("hex"),
   };
@@ -1237,6 +1240,8 @@ const routes = [
     db.live.isLive = false;
     db.live.startedAt = null;
     await saveDb();
+    // Nobody is watching over the chat once the show ends.
+    await chatRoom.setOpen(false);
     playout.refresh();
     channelOutput.refresh();
     sendJson(response, 200, studioLive());
@@ -1277,6 +1282,14 @@ const routes = [
   ["PUT", "/api/studio/logo", "live", async (request, response) => {
     await saveLogo({ ...db.settings.logo, ...(await readJson(request)) });
     sendJson(response, 200, db.settings.logo);
+  }],
+  // The live chat: TAKE CHAT in Go Live opens it, and the Chat window opens and closes it.
+  ["GET", "/api/studio/chat", true, (request, response) => sendJson(response, 200, chatRoom.status())],
+  ["PUT", "/api/studio/chat", ["live", "chat"], async (request, response) => {
+    const { open } = await readJson(request);
+    if (typeof open !== "boolean") throw new HttpError(400, "Say whether the chat is open");
+    await chatRoom.setOpen(open);
+    sendJson(response, 200, chatRoom.status());
   }],
   ["POST", "/api/studio/live/key", "admin", async (request, response) => {
     db.live.streamKey = randomBytes(12).toString("hex");
@@ -1654,17 +1667,19 @@ const server = createServer(async (request, response) => {
 // The browser switcher streams its program output here; it publishes as the live encoder.
 // Studio WebSockets carry the session cookie, which browsers also send on cross-site handshakes,
 // so they must come from our own origin.
+function sameOrigin(request) {
+  try {
+    return new URL(request.headers.origin).host === request.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 function authorizeStudioSocket(request, access) {
   const session = currentSession(request);
   if (!session) return "401 Unauthorized";
   if (!allowed(session, access)) return "403 Forbidden";
-  let originHost = null;
-  try {
-    originHost = new URL(request.headers.origin).host;
-  } catch {
-    return "403 Forbidden";
-  }
-  if (originHost !== request.headers.host) return "403 Forbidden";
+  if (!sameOrigin(request)) return "403 Forbidden";
   request.studioUser = session.user;
   return null;
 }
@@ -1684,7 +1699,20 @@ const guestRoom = attachGuestRoom(server, {
   iceServers,
 });
 
-const socketPaths = new Set(["/api/studio/switcher/output", "/api/studio/guests/signal", "/api/guest/signal"]);
+const chatRoom = attachChatRoom(server, {
+  viewerPath: "/api/chat",
+  studioPath: "/api/studio/chat/socket",
+  authorizeStudio: (request) => authorizeStudioSocket(request, "chat"),
+  sameOrigin,
+  addressOf: clientIp,
+  isOpen: () => db.chat.open,
+  saveOpen: async (open) => {
+    db.chat.open = open;
+    await saveDb();
+  },
+});
+
+const socketPaths = new Set(["/api/chat", "/api/studio/chat/socket", "/api/studio/switcher/output", "/api/studio/guests/signal", "/api/guest/signal"]);
 server.on("upgrade", (request, socket) => {
   if (!socketPaths.has(new URL(request.url, "http://localhost").pathname)) socket.destroy();
 });
@@ -1700,6 +1728,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
     restreams.shutdown();
     channelOutput.shutdown();
     guestRoom.shutdown();
+    chatRoom.shutdown();
     // Save the last minute of viewing before leaving.
     const saved = viewers.shutdown();
     server.close(() => void saved.then(() => process.exit(0)));
