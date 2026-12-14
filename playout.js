@@ -16,6 +16,9 @@ const handoverDelayMs = 1000;
 // 1 fps image sequence over the top-right of the picture. The last image is repeated because the
 // final frame of a sequence gets no screen time.
 const countdownSeconds = 10;
+
+const endlessGuardSec = 30 * 60;
+const joinAfterSec = 5 * 60;
 const countdownImages = join(dirname(fileURLToPath(import.meta.url)), "countdown", "bk-%02d.png");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -37,7 +40,9 @@ function startPosition(items, elapsedSec) {
 // `breakInSec`: seconds from now until a break starts, if one is coming. When the countdown falls
 // within this item, it is drawn into the picture so every viewer sees it in step with the video.
 function ffmpegArgs(item, offsetSec, output, breakInSec = null) {
-  const limit = item.durationMinutes > 0 ? Math.max(1, item.durationMinutes * 60 - offsetSec) : null;
+  // A movie plays to its real end, whatever length was entered; the extra only stops a link that never ends.
+  const lengthSec = item.durationMinutes * 60 + (item.playToEnd ? endlessGuardSec : 0);
+  const limit = item.durationMinutes > 0 ? Math.max(1, lengthSec - offsetSec) : null;
   const countdownAt = breakInSec === null ? null : breakInSec - countdownSeconds;
   const countdown = countdownAt !== null && countdownAt > -countdownSeconds && (limit === null || countdownAt < limit);
   // Scale every item to one format so the outgoing stream stays consistent between items.
@@ -89,8 +94,9 @@ const IDLE = { state: "idle", kind: null, slotId: null, slotTitle: null, playlis
 // `getPlan` returns null, or a plan:
 //   { key, kind, id, title, playlistName, items, loop,
 //     alignTo?: ISO time  – start where the schedule says we should be by now (scheduled slots)
-//     resumeKey?: string  – carry on from where this was last stopped (the fill playlist)
-//     onFinished?: fn     – called when a non-looping plan (a break) has played every item }
+//     resumeKey?: string  – carry on from where this was last stopped (the fill playlist, a movie)
+//     elapsedSec?: number – how far in it should be if it has no such position (a movie, after a restart)
+//     onFinished?: fn     – called when a non-looping plan (a break or movie) has played every item }
 // A new key replaces whatever is playing. `nextBreakAt` returns when the next break starts (ms), or
 // null, so a countdown can be shown before it.
 export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ffmpegPath = "ffmpeg" }) {
@@ -128,6 +134,9 @@ export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ff
 
   function startOf(plan) {
     if (plan.resumeKey && positions.has(plan.resumeKey)) return positions.get(plan.resumeKey);
+    // A movie starts from the beginning unless it should be well under way already, so one that is
+    // held up for a moment isn't joined part-way.
+    if (plan.elapsedSec !== undefined) return plan.elapsedSec < joinAfterSec ? { index: 0, offsetSec: 0 } : startPosition(plan.items, plan.elapsedSec);
     if (plan.alignTo) return startPosition(plan.items, (Date.now() - Date.parse(plan.alignTo)) / 1000);
     return { index: 0, offsetSec: 0 };
   }
@@ -173,6 +182,14 @@ export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ff
         await sleep(quickRetryDelayMs);
         continue;
       }
+      // A movie whose link dropped part-way carries on from the same spot rather than being cut short.
+      if (!result.ok && item.playToEnd && ranSeconds >= quickFailSeconds && offsetSec + ranSeconds < item.durationMinutes * 60 - 30) {
+        console.error(`Playout: "${item.title}" was interrupted, resuming: ${result.message}`);
+        offsetSec += Math.floor(ranSeconds);
+        retries = 0;
+        await sleep(quickRetryDelayMs);
+        continue;
+      }
       retries = 0;
       if (!result.ok && ranSeconds < quickFailSeconds) {
         failuresInRow += 1;
@@ -208,7 +225,7 @@ export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ff
     const item = plan.items[position.index];
     let offsetSec = Math.floor(position.offsetSec + (Date.now() - position.started) / 1000);
     let index = position.index;
-    if (item && item.durationMinutes > 0 && offsetSec >= item.durationMinutes * 60) {
+    if (item && !item.playToEnd && item.durationMinutes > 0 && offsetSec >= item.durationMinutes * 60) {
       index = (index + 1) % plan.items.length;
       offsetSec = 0;
     }

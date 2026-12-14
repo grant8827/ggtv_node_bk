@@ -89,20 +89,6 @@ export function occurrences(entry, fromMs, toMs, limit = 5000) {
   return result;
 }
 
-// The first pair of overlapping occurrences of two breaks within the window, if any.
-export function firstOverlap(a, b, fromMs, toMs) {
-  const left = occurrences(a, fromMs, toMs);
-  const right = occurrences(b, fromMs, toMs);
-  let i = 0;
-  let j = 0;
-  while (i < left.length && j < right.length) {
-    if (left[i].start < right[j].end && right[j].start < left[i].end) return left[i];
-    if (left[i].end <= right[j].end) i += 1;
-    else j += 1;
-  }
-  return null;
-}
-
 // Whether a repeating break has no more occurrences after `nowMs`.
 export function seriesFinished(entry, nowMs) {
   if (!entry.repeat || entry.repeat.frequency === "once") return Date.parse(entry.end) <= nowMs;

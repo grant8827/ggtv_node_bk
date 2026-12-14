@@ -13,7 +13,7 @@ import { PLATFORMS, startRestreams } from "./restream.js";
 import { attachGuestRoom } from "./guestRoom.js";
 import { attachChatRoom } from "./chatRoom.js";
 import { DEFAULT_LOGO, startChannelOutput } from "./channelOutput.js";
-import { FREQUENCIES, firstOverlap, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
+import { FREQUENCIES, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
 import { codeEmail, createMailer, inviteEmail } from "./mailer.js";
 import { startViewers, VIEWER_KEEP_DAYS } from "./viewers.js";
 
@@ -502,12 +502,75 @@ function programAiring(nowMs) {
 // Program airings that have played their file to the end (so a restart doesn't play it again).
 const finishedPrograms = new Set();
 
+// ---------- movies ----------
+
+// A movie has a start time only and plays once to its end. Breaks inside it pause it, so it ends
+// that much later.
+const finishedMovies = new Set();
+let activeMovieId = null;
+
+const runningMinutes = (items) => items.reduce((sum, item) => sum + item.durationMinutes, 0);
+
+// How long breaks take up between two times (ms).
+function breakTimeBetween(fromMs, toMs) {
+  return toMs <= fromMs ? 0 : breakOccurrences(fromMs, toMs)
+    .reduce((sum, time) => sum + Math.max(0, Math.min(toMs, Date.parse(time.end)) - Math.max(fromMs, Date.parse(time.start))), 0);
+}
+
+// When a movie starting at this time is over, with the breaks inside it.
+function movieEnd(entry, start) {
+  const startMs = Date.parse(start);
+  const lengthMs = runningMinutes(entry.items) * 60000;
+  let endMs = startMs + lengthMs;
+  for (let round = 0; round < 30; round += 1) {
+    const next = startMs + lengthMs + breakTimeBetween(startMs, endMs);
+    if (next === endMs) break;
+    endMs = next;
+  }
+  return new Date(endMs).toISOString();
+}
+
+// The times an entry is on air that overlap [fromMs, toMs), counting the breaks inside movies.
+function airTimes(entry, fromMs, toMs, limit) {
+  if (entry.kind !== "movie") return occurrences(entry, fromMs, toMs, limit);
+  // Breaks can stretch a movie into the window, so look back further for its start.
+  return occurrences(entry, fromMs - DAY_MS / 2, toMs, limit && limit + 200)
+    .map((time) => ({ start: time.start, end: movieEnd(entry, time.start) }))
+    .filter((time) => Date.parse(time.end) > fromMs)
+    .slice(0, limit);
+}
+
+// The movie that should be on now: the one under way until it has played to its end (even if that
+// runs past its time), else one whose time it is.
+function currentMovie(nowMs) {
+  const airings = db.schedule
+    .filter((entry) => entry.kind === "movie")
+    .flatMap((entry) => occurrences(entry, nowMs - DAY_MS, nowMs + 1).map(({ start }) => ({ entry, start, id: `${entry.id}@${start}` })))
+    .filter((airing) => !finishedMovies.has(airing.id));
+  return airings.find((airing) => airing.id === activeMovieId)
+    ?? airings.find((airing) => Date.parse(movieEnd(airing.entry, airing.start)) > nowMs)
+    ?? null;
+}
+
+// A live show takes the channel over. The movie it interrupted carries on afterwards only if its
+// time isn't over by then.
+function releaseMovieDuringLive() {
+  if (!activeMovieId) return;
+  const movie = currentMovie(Date.now());
+  if (movie?.id === activeMovieId && Date.parse(movieEnd(movie.entry, movie.start)) > Date.now()) return;
+  finishedMovies.add(activeMovieId);
+  activeMovieId = null;
+}
+
 // What the server channel plays when nobody is live from the studio, in priority order:
-// a due break (played once), a program's host file (played once), a scheduled playlist slot,
+// a due break (played once), a movie (played once, to its end), a program's host file (played once), a scheduled playlist slot,
 // then the channel fill playlist.
 // Live-show slots need the studio, so the fill keeps playing through them.
 function playoutPlan() {
-  if (db.live.isLive) return null;
+  if (db.live.isLive) {
+    releaseMovieDuringLive();
+    return null;
+  }
   const now = new Date().toISOString();
 
   const breaks = breakOccurrences(Date.now() - 86400000, Date.now() + breakGraceMs);
@@ -521,6 +584,22 @@ function playoutPlan() {
       onFinished: () => {
         finishedBreaks.add(due.id);
         activeBreakId = null;
+      },
+    };
+  }
+
+  const movie = currentMovie(Date.now());
+  const movieItems = movie ? playableItems(movie.entry.items) : [];
+  if (movieItems.length) {
+    const startMs = Date.parse(movie.start);
+    activeMovieId = movie.id;
+    return {
+      key: `movie:${movie.id}:${movieItems.map((item) => item.mediaId ?? item.url).join("|")}`, kind: "movie", id: movie.id,
+      title: movie.entry.title, playlistName: "Movie", items: movieItems.map((item) => ({ ...item, playToEnd: true })), loop: false,
+      resumeKey: `movie:${movie.id}`, elapsedSec: (Date.now() - startMs - breakTimeBetween(startMs, Date.now())) / 1000,
+      onFinished: () => {
+        finishedMovies.add(movie.id);
+        activeMovieId = null;
       },
     };
   }
@@ -587,13 +666,15 @@ const hlsBaseUrl = () => db.settings.hlsBaseUrl || defaultHlsBaseUrl;
 const rtmpUrl = () => db.settings.rtmpIngestUrl || defaultRtmpUrl;
 
 // Shows in the programme guide: one-off slots, and each airing of a repeating program in the
-// next two weeks. Breaks are for the automation, not the guide.
-function guideEntries(nowMs) {
+// next two weeks. Breaks are for the automation, not the guide. A movie's end includes the breaks in
+// it, unless only the start times are needed.
+function guideEntries(nowMs, { ends = true } = {}) {
+  const times = ends ? airTimes : occurrences;
   return db.schedule
     .filter((entry) => entry.kind !== "break")
     .flatMap((entry) => repeats(entry)
-      ? occurrences(entry, nowMs, nowMs + 14 * DAY_MS, 100).map((time) => ({ ...entry, ...time, id: `${entry.id}@${time.start}`, seriesId: entry.id }))
-      : Date.parse(entry.end) > nowMs ? [entry] : [])
+      ? times(entry, nowMs, nowMs + 14 * DAY_MS, 100).map((time) => ({ ...entry, ...time, id: `${entry.id}@${time.start}`, seriesId: entry.id }))
+      : times(entry, nowMs, Infinity, 1).map((time) => ({ ...entry, ...time })))
     .sort((a, b) => a.start.localeCompare(b.start));
 }
 
@@ -605,7 +686,7 @@ function publicLive() {
   const source = isLive ? "live" : run.state === "playing" || run.state === "starting" ? "playlist" : "off";
   // A scheduled show takes over from the playlist, so its videos after that start aren't coming up.
   const now = new Date().toISOString();
-  const nextShow = guideEntries(Date.now()).find((entry) => entry.start > now)?.start;
+  const nextShow = guideEntries(Date.now(), { ends: false }).find((entry) => entry.start > now)?.start;
   const upcoming = (run.upcoming ?? []).filter((item) => !nextShow || (item.start && item.start < nextShow));
   return {
     isLive,
@@ -738,10 +819,12 @@ function scheduleView(entries, { withOccurrences = false } = {}) {
       const withFile = (time) => entry.kind === "program" ? { ...time, items: target?.start === time.start ? entry.items : [] } : time;
       return {
         ...entry,
+        // The studio sees when a movie really ends, with the breaks inside it.
+        ...(withOccurrences && entry.kind === "movie" ? { end: movieEnd(entry, entry.start) } : {}),
         playlistName: db.playlists.find((playlist) => playlist.id === entry.playlistId)?.name ?? null,
         ...(withOccurrences && entry.kind === "program" ? { fileAirsAt: target?.start ?? null, nextAiring: nextAiring(entry, nowMs), ...(repeats(entry) ? {} : withFile(entry)) } : {}),
         ...(withOccurrences && repeats(entry)
-          ? { occurrences: occurrences(entry, nowMs - 86400000, nowMs + 2 * 86400000, 500).map(withFile), finished: seriesFinished(entry, nowMs) }
+          ? { occurrences: airTimes(entry, nowMs - 86400000, nowMs + 2 * 86400000, 500).map(withFile), finished: seriesFinished(entry, nowMs) }
           : {}),
       };
     });
@@ -806,20 +889,42 @@ function hostEmailInput(value) {
   return email;
 }
 
-// Where two shows first clash, if they do. A one-off show is checked against every airing of the
-// other; two repeating ones over the next two months.
-function showOverlap(a, b) {
-  if (!repeats(b)) return occurrences(a, Date.parse(b.start), Date.parse(b.end), 1)[0] ?? null;
-  if (!repeats(a)) return occurrences(b, Date.parse(a.start), Date.parse(a.end), 1).length ? { start: a.start } : null;
-  const fromMs = Math.max(Date.now(), Date.parse(a.start)) - DAY_MS;
-  return firstOverlap(a, b, fromMs, fromMs + 62 * DAY_MS);
+// Where a new entry first clashes with one already scheduled, if it does: the time on air of the
+// existing one. A one-off is checked against every airing of the other; two repeating ones over the
+// next two months.
+function timeTaken(candidate, entry) {
+  if (!repeats(candidate)) {
+    const own = airTimes(candidate, Date.parse(candidate.start) - 1, Infinity, 1)[0];
+    return own ? airTimes(entry, Date.parse(own.start), Date.parse(own.end), 1)[0] ?? null : null;
+  }
+  if (!repeats(entry)) {
+    const other = airTimes(entry, Date.parse(entry.start) - 1, Infinity, 1)[0];
+    return other && airTimes(candidate, Date.parse(other.start), Date.parse(other.end), 1).length ? other : null;
+  }
+  const fromMs = Math.max(Date.now(), Date.parse(candidate.start)) - DAY_MS;
+  const left = airTimes(candidate, fromMs, fromMs + 62 * DAY_MS);
+  const right = airTimes(entry, fromMs, fromMs + 62 * DAY_MS);
+  for (let i = 0, j = 0; i < left.length && j < right.length;) {
+    if (left[i].start < right[j].end && right[j].start < left[i].end) return right[j];
+    if (left[i].end <= right[j].end) i += 1;
+    else j += 1;
+  }
+  return null;
+}
+
+// e.g. "That time is taken by "Sunday Worship" (Sun, Dec 20, 9:00 AM to 10:30 AM). Choose another time."
+function timeTakenMessage(entry, time, timeZone) {
+  const day = (iso) => new Date(iso).toLocaleDateString("en-US", { timeZone, weekday: "short", month: "short", day: "numeric" });
+  const clock = (iso) => new Date(iso).toLocaleTimeString("en-US", { timeZone, hour: "numeric", minute: "2-digit" });
+  const until = `${day(time.end) === day(time.start) ? "" : `${day(time.end)}, `}${clock(time.end)}`;
+  return `That time is taken by ${entry.kind === "break" ? "the break " : ""}"${entry.title}" (${day(time.start)}, ${clock(time.start)} to ${until}). Choose another time.`;
 }
 
 function scheduleInput(body, ignoreId) {
   const title = text(body.title, "Title", { min: 1, max: 120 });
   const description = text(body.description, "Description", { max: 500 });
   const start = isoDate(body.start, "Start time");
-  const kind = ["playlist", "break", "program"].includes(body.kind) ? body.kind : "live";
+  const kind = ["playlist", "break", "program", "movie"].includes(body.kind) ? body.kind : "live";
   const existing = ignoreId ? db.schedule.find((entry) => entry.id === ignoreId) : null;
 
   let end;
@@ -827,18 +932,20 @@ function scheduleInput(body, ignoreId) {
   let items;
   let repeat = null;
   let program = {};
-  if (kind === "break") {
-    // A break plays its videos once; its end is when they're expected to finish.
+  if (kind === "break" || kind === "movie") {
+    // A break or movie plays its videos once; its end is when they're expected to finish.
     items = itemsInput(body.items, 50);
-    if (!items.length) throw new HttpError(400, "Add at least one video to the break");
+    if (!items.length) throw new HttpError(400, `Add at least one video to the ${kind}`);
+    const unknown = kind === "movie" && items.find((item) => !item.durationMinutes);
+    if (unknown) throw new HttpError(400, `Enter how many minutes "${unknown.title}" is, so the schedule knows when the movie ends`);
     // Unknown lengths (0) still reserve a minute so the break has a window to start in.
-    const totalMinutes = items.reduce((sum, item) => sum + item.durationMinutes, 0) || 1;
+    const totalMinutes = runningMinutes(items) || 1;
     end = new Date(Date.parse(start) + totalMinutes * 60000).toISOString();
     repeat = repeatInput(body.repeat);
     if (repeat?.everyMinutes && repeat.everyMinutes < totalMinutes) {
-      throw new HttpError(400, `The break is ${Math.ceil(totalMinutes)} minutes long, so it can't repeat every ${repeat.everyMinutes} minutes`);
+      throw new HttpError(400, `The ${kind} is ${Math.ceil(totalMinutes)} minutes long, so it can't repeat every ${repeat.everyMinutes} minutes`);
     }
-    if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, "The end date is before the first break");
+    if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, `The end date is before the first ${kind}`);
   } else {
     end = isoDate(body.end, "End time");
     if (end <= start) throw new HttpError(400, "End time must be after the start time");
@@ -870,37 +977,21 @@ function scheduleInput(body, ignoreId) {
     }
   }
 
-  // Breaks interrupt shows, so they may sit inside a show; they just can't overlap each other.
-  const isBreak = (entry) => entry.kind === "break";
-  if (kind === "break") {
-    // Repeating breaks are compared over the next two months.
-    const candidate = { start, end, repeat };
-    const fromMs = Math.max(Date.now(), Date.parse(start)) - 86400000;
-    for (const entry of db.schedule) {
-      if (entry.id === ignoreId || !isBreak(entry)) continue;
-      const overlap = firstOverlap(candidate, entry, fromMs, fromMs + 62 * 86400000);
-      if (overlap) {
-        const when = new Date(overlap.start).toLocaleString("en-US", { timeZone: repeat?.timeZone ?? entry.repeat?.timeZone ?? "UTC", dateStyle: "medium", timeStyle: "short" });
-        throw new HttpError(409, `Overlaps with the break "${entry.title}" (${when})`);
-      }
-    }
-  } else {
-    // Shows can't overlap each other; repeating programs are compared airing by airing.
-    const candidate = { start, end, repeat };
-    for (const entry of db.schedule) {
-      if (entry.id === ignoreId || isBreak(entry)) continue;
-      const overlap = showOverlap(candidate, entry);
-      if (!overlap) continue;
-      const when = repeats(candidate) || repeats(entry)
-        ? ` (${new Date(overlap.start).toLocaleString("en-US", { timeZone: repeat?.timeZone ?? entry.repeat?.timeZone ?? "UTC", dateStyle: "medium", timeStyle: "short" })})`
-        : "";
-      throw new HttpError(409, `Overlaps with "${entry.title}"${when}`);
-    }
+  // Breaks interrupt shows, so they may sit inside a show; otherwise one time holds one event.
+  const candidate = { kind, start, end, repeat, items };
+  const timeZone = typeof body.timeZone === "string" && validTimeZone(body.timeZone) ? body.timeZone : repeat?.timeZone ?? "UTC";
+  // Changing only the name or videos of an event that keeps its times can't take anyone's place.
+  const sameTimes = existing && (existing.kind === "break") === (kind === "break") && existing.start === start && existing.end === end
+    && JSON.stringify(existing.repeat ?? null) === JSON.stringify(repeat);
+  for (const entry of sameTimes ? [] : db.schedule) {
+    if (entry.id === ignoreId || (entry.kind === "break") !== (kind === "break")) continue;
+    const time = timeTaken(candidate, entry);
+    if (time) throw new HttpError(409, timeTakenMessage(entry, time, timeZone));
   }
 
   return {
     title, description, start, end, kind, playlistId, updatedAt: new Date().toISOString(),
-    ...(items ? { items } : {}), ...(kind === "break" || kind === "program" ? { repeat } : {}), ...program,
+    ...(items ? { items } : {}), ...(kind === "break" || kind === "program" || kind === "movie" ? { repeat } : {}), ...program,
   };
 }
 
@@ -933,7 +1024,7 @@ function mediaUsers(mediaId) {
   const uses = (items) => (items ?? []).some((item) => item.mediaId === mediaId);
   return [
     ...db.playlists.filter((playlist) => uses(playlist.items)).map((playlist) => playlist.name),
-    ...db.schedule.filter((entry) => uses(entry.items)).map((entry) => `${entry.kind === "break" || entry.kind === "program" ? entry.kind : "slot"} "${entry.title}"`),
+    ...db.schedule.filter((entry) => uses(entry.items)).map((entry) => `${["break", "program", "movie"].includes(entry.kind) ? entry.kind : "slot"} "${entry.title}"`),
   ];
 }
 
