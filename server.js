@@ -14,6 +14,7 @@ import { attachGuestRoom } from "./guestRoom.js";
 import { DEFAULT_LOGO, startChannelOutput } from "./channelOutput.js";
 import { FREQUENCIES, firstOverlap, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
 import { codeEmail, createMailer, inviteEmail } from "./mailer.js";
+import { startViewers, VIEWER_KEEP_DAYS } from "./viewers.js";
 
 const port = Number(process.env.PORT) || 3001;
 const appDir = path.dirname(fileURLToPath(import.meta.url));
@@ -196,6 +197,8 @@ function saveDb() {
 }
 
 await saveDb();
+
+const viewers = await startViewers({ pool, dataDir });
 
 // ---------- http helpers ----------
 
@@ -1196,7 +1199,12 @@ const routes = [
   }],
   ["GET", "/api/auth/session", true, (request, response, { session }) => sendJson(response, 200, sessionView(session))],
 
-  ["GET", "/api/live", false, (request, response) => sendJson(response, 200, publicLive(), PUBLIC_READ)],
+  ["GET", "/api/live", false, (request, response, { session }) => {
+    const live = publicLive();
+    // Staff checking the channel aren't viewers, and neither is anyone looking at OFF AIR.
+    if (live.source !== "off" && !session) viewers.seen(clientIp(request), request.headers["user-agent"]);
+    sendJson(response, 200, live, PUBLIC_READ);
+  }],
   ["GET", "/api/schedule", false, (request, response) => {
     // Videos and program hosts' details stay in the studio.
     const listings = guideEntries(Date.now()).map(({ items, host, ...entry }) => entry);
@@ -1247,6 +1255,16 @@ const routes = [
     db.settings = { ...db.settings, hlsBaseUrl, rtmpIngestUrl };
     await saveDb();
     sendJson(response, 200, settingsView());
+  }],
+  // Viewer analytics (Settings → Viewers). These include IP addresses, so they are for admins only.
+  ["GET", "/api/studio/viewers/now", "admin", (request, response) => sendJson(response, 200, viewers.now())],
+  ["GET", "/api/studio/viewers", "admin", async (request, response) => {
+    const { searchParams } = new URL(request.url, "http://localhost");
+    const days = Number(searchParams.get("days") ?? 7);
+    if (!Number.isInteger(days) || days < 1 || days > VIEWER_KEEP_DAYS) throw new HttpError(400, `Choose between 1 and ${VIEWER_KEEP_DAYS} days`);
+    const timeZone = searchParams.get("timeZone") || "UTC";
+    if (!validTimeZone(timeZone)) throw new HttpError(400, "Unknown time zone");
+    sendJson(response, 200, await viewers.report(days, timeZone));
   }],
   ["PUT", "/api/studio/settings/logo", "admin", async (request, response) => {
     await saveLogo(await readJson(request));
@@ -1680,7 +1698,9 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
     restreams.shutdown();
     channelOutput.shutdown();
     guestRoom.shutdown();
-    server.close(() => process.exit(0));
+    // Save the last minute of viewing before leaving.
+    const saved = viewers.shutdown();
+    server.close(() => void saved.then(() => process.exit(0)));
     setTimeout(() => process.exit(0), 3000).unref();
   });
 }

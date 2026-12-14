@@ -8,6 +8,8 @@
     "dev": "node --env-file-if-exists=.env --watch server.js"
   },
   "dependencies": {
+    "@ip-location-db/dbip-city-mmdb": "2.3.2026060513",
+    "maxmind": "5.1.1",
     "nodemailer": "10.6.3",
     "pg": "8.23.1",
     "ws": "8.22.0"
