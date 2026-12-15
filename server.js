@@ -481,35 +481,57 @@ function programTarget(entry) {
   const file = entry.items?.[0];
   if (entry.kind !== "program" || !file?.uploadedAt) return null;
   const fromMs = Date.parse(file.uploadedAt);
-  return occurrences(entry, fromMs, fromMs + 400 * DAY_MS, 3).find((time) => Date.parse(time.start) > fromMs) ?? null;
+  const time = occurrences(entry, fromMs, fromMs + 400 * DAY_MS, 3).find((item) => Date.parse(item.start) > fromMs);
+  return time ? { start: time.start, end: showEnd(time.start, runningMinutes(entry.items)) } : null;
 }
 
 // The program's airing on now, or else its next one.
 function nextAiring(entry, nowMs = Date.now()) {
-  return occurrences(entry, nowMs, nowMs + 400 * DAY_MS, 1)[0] ?? null;
+  return airTimes(entry, nowMs, nowMs + 400 * DAY_MS, 1)[0] ?? null;
 }
 
-// The program airing right now, if any, and whether its host's file is the one for this airing.
-function programAiring(nowMs) {
-  for (const entry of db.schedule) {
-    if (entry.kind !== "program") continue;
-    const time = occurrences(entry, nowMs, nowMs + 1, 1)[0];
-    if (time) return { entry, time, hasFile: programTarget(entry)?.start === time.start };
+// The next airing that hasn't started yet: the one a newly added video is for.
+function upcomingAiring(entry, nowMs = Date.now()) {
+  return occurrences(entry, nowMs, nowMs + 400 * DAY_MS, 3).find((time) => Date.parse(time.start) > nowMs) ?? null;
+}
+
+// How long a program's video can be at an airing: until the next event scheduled after it starts
+// (breaks inside don't count). Null when nothing follows within two days.
+function programRoom(entry, startIso) {
+  const startMs = Date.parse(startIso);
+  let next = null;
+  for (const other of db.schedule) {
+    if (other.id === entry.id || other.kind === "break") continue;
+    const time = airTimes(other, startMs, startMs + 2 * DAY_MS, 3).find((item) => Date.parse(item.start) >= startMs);
+    if (time && (!next || time.start < next.start)) next = { start: time.start, title: other.title };
   }
-  return null;
+  if (!next) return null;
+  const nextMs = Date.parse(next.start);
+  return { ...next, minutes: Math.max(0, (nextMs - startMs - breakTimeBetween(startMs, nextMs)) / 60000) };
 }
 
-// Program airings that have played their file to the end (so a restart doesn't play it again).
-const finishedPrograms = new Set();
+// Why a video of this length doesn't fit the program's next airing, if it doesn't.
+function programTooLong(entry, seconds, ending) {
+  const air = upcomingAiring(entry);
+  const room = air && programRoom(entry, air.start);
+  if (!room || seconds <= room.minutes * 60 + 60) return null;
+  const clock = new Date(room.start).toLocaleTimeString("en-US", { timeZone: entry.timeZone || "UTC", hour: "numeric", minute: "2-digit" });
+  return `That video is ${Math.ceil(seconds / 60)} minutes long, but "${room.title}" starts at ${clock}, ${Math.floor(room.minutes)} minutes after the program. ${ending}`;
+}
 
-// ---------- movies ----------
+// ---------- movies and programs ----------
 
-// A movie has a start time only and plays once to its end. Breaks inside it pause it, so it ends
-// that much later.
-const finishedMovies = new Set();
-let activeMovieId = null;
+// A movie or program has a start time only and plays once to its end. Breaks inside it pause it,
+// so it ends that much later. A program's length is its video's, at the airing the video is for.
+const finishedShows = new Set();
+let activeShowId = null;
 
-const runningMinutes = (items) => items.reduce((sum, item) => sum + item.durationMinutes, 0);
+const runningMinutes = (items) => (items ?? []).reduce((sum, item) => sum + item.durationMinutes, 0);
+
+// A program airing without a video holds a minute in the schedule; the fill playlist plays then.
+function programMinutes(entry, start) {
+  return programTarget(entry)?.start === start ? runningMinutes(entry.items) || 1 : 1;
+}
 
 // How long breaks take up between two times (ms).
 function breakTimeBetween(fromMs, toMs) {
@@ -517,10 +539,10 @@ function breakTimeBetween(fromMs, toMs) {
     .reduce((sum, time) => sum + Math.max(0, Math.min(toMs, Date.parse(time.end)) - Math.max(fromMs, Date.parse(time.start))), 0);
 }
 
-// When a movie starting at this time is over, with the breaks inside it.
-function movieEnd(entry, start) {
+// When a movie or program of this many minutes starting at this time is over, with the breaks inside it.
+function showEnd(start, minutes) {
   const startMs = Date.parse(start);
-  const lengthMs = runningMinutes(entry.items) * 60000;
+  const lengthMs = minutes * 60000;
   let endMs = startMs + lengthMs;
   for (let round = 0; round < 30; round += 1) {
     const next = startMs + lengthMs + breakTimeBetween(startMs, endMs);
@@ -530,45 +552,51 @@ function movieEnd(entry, start) {
   return new Date(endMs).toISOString();
 }
 
-// The times an entry is on air that overlap [fromMs, toMs), counting the breaks inside movies.
+const showMinutes = (entry, start) => entry.kind === "program" ? programMinutes(entry, start) : runningMinutes(entry.items);
+const airingEnd = (entry, start) => showEnd(start, showMinutes(entry, start));
+
+// The times an entry is on air that overlap [fromMs, toMs), counting the breaks inside movies and programs.
 function airTimes(entry, fromMs, toMs, limit) {
-  if (entry.kind !== "movie") return occurrences(entry, fromMs, toMs, limit);
+  if (entry.kind !== "movie" && entry.kind !== "program") return occurrences(entry, fromMs, toMs, limit);
   // Breaks can stretch a movie into the window, so look back further for its start.
   return occurrences(entry, fromMs - DAY_MS / 2, toMs, limit && limit + 200)
-    .map((time) => ({ start: time.start, end: movieEnd(entry, time.start) }))
+    .map((time) => ({ start: time.start, end: airingEnd(entry, time.start) }))
     .filter((time) => Date.parse(time.end) > fromMs)
     .slice(0, limit);
 }
 
-// The movie that should be on now: the one under way until it has played to its end (even if that
-// runs past its time), else one whose time it is.
-function currentMovie(nowMs) {
+// A movie airing, or a program airing that has its video.
+const playsAt = (entry, start) => entry.kind === "movie" || programTarget(entry)?.start === start;
+
+// The movie or program that should be on now: the one under way until it has played to its end
+// (even if that runs past its time), else one whose time it is.
+function currentShow(nowMs) {
   const airings = db.schedule
-    .filter((entry) => entry.kind === "movie")
+    .filter((entry) => entry.kind === "movie" || (entry.kind === "program" && entry.items?.length))
     .flatMap((entry) => occurrences(entry, nowMs - DAY_MS, nowMs + 1).map(({ start }) => ({ entry, start, id: `${entry.id}@${start}` })))
-    .filter((airing) => !finishedMovies.has(airing.id));
-  return airings.find((airing) => airing.id === activeMovieId)
-    ?? airings.find((airing) => Date.parse(movieEnd(airing.entry, airing.start)) > nowMs)
+    .filter((airing) => !finishedShows.has(airing.id) && playsAt(airing.entry, airing.start));
+  return airings.find((airing) => airing.id === activeShowId)
+    ?? airings.find((airing) => Date.parse(airingEnd(airing.entry, airing.start)) > nowMs)
     ?? null;
 }
 
-// A live show takes the channel over. The movie it interrupted carries on afterwards only if its
-// time isn't over by then.
-function releaseMovieDuringLive() {
-  if (!activeMovieId) return;
-  const movie = currentMovie(Date.now());
-  if (movie?.id === activeMovieId && Date.parse(movieEnd(movie.entry, movie.start)) > Date.now()) return;
-  finishedMovies.add(activeMovieId);
-  activeMovieId = null;
+// A live show takes the channel over. The movie or program it interrupted carries on afterwards
+// only if its time isn't over by then.
+function releaseShowDuringLive() {
+  if (!activeShowId) return;
+  const show = currentShow(Date.now());
+  if (show?.id === activeShowId && Date.parse(airingEnd(show.entry, show.start)) > Date.now()) return;
+  finishedShows.add(activeShowId);
+  activeShowId = null;
 }
 
 // What the server channel plays when nobody is live from the studio, in priority order:
-// a due break (played once), a movie (played once, to its end), a program's host file (played once), a scheduled playlist slot,
-// then the channel fill playlist.
+// a due break (played once), a movie or program video (played once, to its end), a scheduled
+// playlist slot, then the channel fill playlist.
 // Live-show slots need the studio, so the fill keeps playing through them.
 function playoutPlan() {
   if (db.live.isLive) {
-    releaseMovieDuringLive();
+    releaseShowDuringLive();
     return null;
   }
   const now = new Date().toISOString();
@@ -588,38 +616,22 @@ function playoutPlan() {
     };
   }
 
-  const movie = currentMovie(Date.now());
-  const movieItems = movie ? playableItems(movie.entry.items) : [];
-  if (movieItems.length) {
-    const startMs = Date.parse(movie.start);
-    activeMovieId = movie.id;
+  // Without a video a program's airing plays the fill playlist.
+  const show = currentShow(Date.now());
+  const showItems = show ? playableItems(show.entry.items) : [];
+  if (showItems.length) {
+    const { kind, title } = show.entry;
+    const startMs = Date.parse(show.start);
+    activeShowId = show.id;
     return {
-      key: `movie:${movie.id}:${movieItems.map((item) => item.mediaId ?? item.url).join("|")}`, kind: "movie", id: movie.id,
-      title: movie.entry.title, playlistName: "Movie", items: movieItems.map((item) => ({ ...item, playToEnd: true })), loop: false,
-      resumeKey: `movie:${movie.id}`, elapsedSec: (Date.now() - startMs - breakTimeBetween(startMs, Date.now())) / 1000,
+      key: `${kind}:${show.id}:${showItems.map((item) => item.mediaId ?? item.url).join("|")}`, kind, id: show.id,
+      title, playlistName: kind === "movie" ? "Movie" : title, items: showItems.map((item) => ({ ...item, playToEnd: true })), loop: false,
+      resumeKey: `${kind}:${show.id}`, elapsedSec: (Date.now() - startMs - breakTimeBetween(startMs, Date.now())) / 1000,
       onFinished: () => {
-        finishedMovies.add(movie.id);
-        activeMovieId = null;
+        finishedShows.add(show.id);
+        activeShowId = null;
       },
     };
-  }
-
-  // A program plays its host's file once from the start of the airing; if the host sent nothing,
-  // or the file ends early, the fill playlist plays.
-  const airing = programAiring(Date.now());
-  if (airing?.hasFile) {
-    const { entry, time } = airing;
-    const airingId = `${entry.id}@${time.start}`;
-    const items = finishedPrograms.has(airingId) ? [] : playableItems(entry.items);
-    const length = items[0]?.durationMinutes ?? 0;
-    const over = length > 0 && Date.now() >= Date.parse(time.start) + length * 60000;
-    if (items.length && !over) {
-      return {
-        key: `program:${airingId}:${items[0].mediaId}`, kind: "program", id: airingId, title: entry.title, playlistName: entry.title,
-        items, loop: false, alignTo: time.start,
-        onFinished: () => finishedPrograms.add(airingId),
-      };
-    }
   }
 
   const slot = db.schedule.find((entry) => entry.kind === "playlist" && entry.start <= now && entry.end > now);
@@ -857,10 +869,10 @@ function scheduleView(entries, { withOccurrences = false } = {}) {
       const withFile = (time) => entry.kind === "program" ? { ...time, items: target?.start === time.start ? entry.items : [] } : time;
       return {
         ...entry,
-        // The studio sees when a movie really ends, with the breaks inside it.
-        ...(withOccurrences && entry.kind === "movie" ? { end: movieEnd(entry, entry.start) } : {}),
+        // The studio sees when a movie or program really ends, with the breaks inside it.
+        ...(withOccurrences && (entry.kind === "movie" || entry.kind === "program") ? { end: airingEnd(entry, entry.start) } : {}),
         playlistName: db.playlists.find((playlist) => playlist.id === entry.playlistId)?.name ?? null,
-        ...(withOccurrences && entry.kind === "program" ? { fileAirsAt: target?.start ?? null, nextAiring: nextAiring(entry, nowMs), ...(repeats(entry) ? {} : withFile(entry)) } : {}),
+        ...(withOccurrences && entry.kind === "program" ? { fileAirsAt: target?.start ?? null, nextAiring: nextAiring(entry, nowMs), ...(repeats(entry) ? {} : { items: withFile({ start: entry.start }).items }) } : {}),
         ...(withOccurrences && repeats(entry)
           ? { occurrences: airTimes(entry, nowMs - 86400000, nowMs + 2 * 86400000, 500).map(withFile), finished: seriesFinished(entry, nowMs) }
           : {}),
@@ -984,28 +996,31 @@ function scheduleInput(body, ignoreId) {
       throw new HttpError(400, `The ${kind} is ${Math.ceil(totalMinutes)} minutes long, so it can't repeat every ${repeat.everyMinutes} minutes`);
     }
     if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, `The end date is before the first ${kind}`);
+  } else if (kind === "program") {
+    // A program has a start time only: it runs as long as the video added for each airing.
+    // Its stored end holds one minute (an airing without a video); airTimes gives the real end.
+    end = new Date(Date.parse(start) + 60000).toISOString();
+    // A program airs once or on a repeat (once on each of those days), with one file for each
+    // airing: uploaded by its host from an emailed link, or added in the studio.
+    repeat = repeatInput({ ...body.repeat, everyMinutes: 0 });
+    if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, "The end date is before the first airing");
+    const programSource = body.programSource === "studio" ? "studio" : "host";
+    const previous = existing?.kind === "program" ? existing : null;
+    let host = null;
+    if (programSource === "host") {
+      const email = hostEmailInput(body.hostEmail);
+      // A new email address gets a new link, so the previous host can't upload any more.
+      host = previous?.host && previous.host.email.toLowerCase() === email.toLowerCase()
+        ? { ...previous.host, email }
+        : { email, token: randomBytes(24).toString("base64url"), invitedAt: null };
+    }
+    const timeZone = typeof body.timeZone === "string" && validTimeZone(body.timeZone) ? body.timeZone : repeat?.timeZone ?? "UTC";
+    items = previous?.items ?? [];
+    program = { programSource, host, timeZone };
   } else {
     end = isoDate(body.end, "End time");
     if (end <= start) throw new HttpError(400, "End time must be after the start time");
-    if (kind === "program") {
-      // A program airs once or on a repeat (once on each of those days), with one file for each
-      // airing: uploaded by its host from an emailed link, or added in the studio.
-      repeat = repeatInput({ ...body.repeat, everyMinutes: 0 });
-      if (repeat?.endDate && repeat.endDate < start.slice(0, 10)) throw new HttpError(400, "The end date is before the first airing");
-      const programSource = body.programSource === "studio" ? "studio" : "host";
-      const previous = existing?.kind === "program" ? existing : null;
-      let host = null;
-      if (programSource === "host") {
-        const email = hostEmailInput(body.hostEmail);
-        // A new email address gets a new link, so the previous host can't upload any more.
-        host = previous?.host && previous.host.email.toLowerCase() === email.toLowerCase()
-          ? { ...previous.host, email }
-          : { email, token: randomBytes(24).toString("base64url"), invitedAt: null };
-      }
-      const timeZone = typeof body.timeZone === "string" && validTimeZone(body.timeZone) ? body.timeZone : repeat?.timeZone ?? "UTC";
-      items = previous?.items ?? [];
-      program = { programSource, host, timeZone };
-    } else if (kind === "playlist" && body.source === "videos") {
+    if (kind === "playlist" && body.source === "videos") {
       // Videos picked for this slot alone (links or uploads), looping until the slot ends.
       items = itemsInput(body.items, 200);
       if (!items.length) throw new HttpError(400, "Add at least one video to this slot");
@@ -1146,6 +1161,8 @@ function airingSummary(entry) {
 function hostView(entry) {
   const nowMs = Date.now();
   const air = nextAiring(entry, nowMs);
+  const upcoming = upcomingAiring(entry, nowMs);
+  const room = upcoming && programRoom(entry, upcoming.start);
   const file = entry.items?.[0] ?? null;
   const media = file && db.media.find((item) => item.id === file.mediaId);
   const target = programTarget(entry);
@@ -1155,7 +1172,8 @@ function hostView(entry) {
     title: entry.title,
     description: entry.description,
     schedule: airingSummary(entry),
-    lengthMinutes: Math.round((Date.parse(entry.end) - Date.parse(entry.start)) / 60000),
+    // The longest video that fits before the next event, or null for no limit.
+    maxMinutes: room ? Math.floor(room.minutes) : null,
     nextAiring: air,
     locked,
     lockMessage: lockMessage(),
@@ -1235,6 +1253,9 @@ async function clearAiredPrograms() {
   for (const entry of db.schedule) {
     if (entry.kind !== "program" || !entry.items?.length) continue;
     const target = programTarget(entry);
+    const show = target && `${entry.id}@${target.start}`;
+    // A video still playing (a late start or a break inside it) is kept until it has ended.
+    if (show && show === activeShowId) continue;
     if (target ? Date.parse(target.end) + programClearAfterMs <= nowMs : seriesFinished(entry, nowMs)) {
       entry.items = [];
       changed = true;
@@ -1569,11 +1590,9 @@ const routes = [
     const media = db.media.find((item) => item.id === body.mediaId && !item.programId);
     if (!media) throw new HttpError(400, "Choose a video from Server media");
     if (entry.items?.length) throw new HttpError(409, "Remove the program's current video before adding another.");
-    if (!nextAiring(entry)) throw new HttpError(409, "There are no more airings of this program scheduled.");
-    const lengthMinutes = (Date.parse(entry.end) - Date.parse(entry.start)) / 60000;
-    if (media.durationSeconds > lengthMinutes * 60 + 60) {
-      throw new HttpError(400, `That video is ${Math.ceil(media.durationSeconds / 60)} minutes long, but the program is ${Math.round(lengthMinutes)} minutes. Choose a shorter one.`);
-    }
+    if (!upcomingAiring(entry)) throw new HttpError(409, "There are no more airings of this program scheduled.");
+    const tooLong = programTooLong(entry, media.durationSeconds, "Choose a shorter one, or move that event.");
+    if (tooLong) throw new HttpError(400, tooLong);
     entry.items = [{
       id: randomUUID(), title: entry.title, url: null, mediaId: media.id, fileName: media.name,
       durationMinutes: Math.round((media.durationSeconds / 60) * 100) / 100, uploadedAt: new Date().toISOString(), addedBy: "studio",
@@ -1625,10 +1644,7 @@ const routes = [
     const air = nextAiring(entry);
     if (!air) throw new HttpError(409, "There are no more airings of this program scheduled.");
     if (Date.now() >= Date.parse(air.start) - programLockMs) throw new HttpError(409, lockMessage());
-    const lengthMinutes = (Date.parse(entry.end) - Date.parse(entry.start)) / 60000;
-    const tooLong = (seconds) => seconds > lengthMinutes * 60 + 60
-      ? `Your video is ${Math.ceil(seconds / 60)} minutes long, but the program is ${Math.round(lengthMinutes)} minutes. Upload a shorter version.`
-      : null;
+    const tooLong = (seconds) => programTooLong(entry, seconds, "Upload a shorter version.")?.replace(/^That video/, "Your video") ?? null;
     // The browser reads the video's length first, so a long one is turned away before it uploads.
     const announced = tooLong(Number(request.headers["x-duration-seconds"]) || 0);
     if (announced) throw new HttpError(400, announced);
