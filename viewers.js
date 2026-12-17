@@ -298,6 +298,7 @@ export async function startViewers({ pool, dataDir, secret }) {
         minutes: Math.round(sessions.reduce((total, session) => total + minutesBetween(Math.max(session.startedAt, since), session.lastSeenAt), 0)),
         mostAtOnce: mostAtOnce(sessions, since),
         daily: byDay(sessions, days, timeZone, now),
+        countries: tally(sessions, since, ({ country }) => ({ country })),
         places: tally(sessions, since, ({ city, region, country }) => ({ city, region, country })),
         devices: tally(sessions, since, ({ userAgent }) => ({ device: describeDevice(userAgent) })),
         recent: sessions.sort((a, b) => b.lastSeenAt - a.lastSeenAt).slice(0, RECENT_LIMIT).map(sessionView),
