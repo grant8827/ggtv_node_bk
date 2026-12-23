@@ -81,8 +81,27 @@ export function slateArgs(destination) {
   ];
 }
 
-// currentSource() returns the RTMP URL to relay, or null for the slate; logo() the logo settings.
-export function startChannelOutput({ currentSource, logo = () => DEFAULT_LOGO, publishUrl, ffmpegPath = "ffmpeg" }) {
+// Whether a stream is really being sent: true or false, or null if it couldn't be checked.
+export function probeStream(url, ffmpegPath = "ffmpeg") {
+  return new Promise((resolve) => {
+    const child = spawn(ffmpegPath, [
+      "-hide_banner", "-loglevel", "error", "-nostdin", "-rw_timeout", "8000000",
+      "-i", url, "-frames:v", "1", "-f", "null", "-",
+    ], { stdio: "ignore" });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+  });
+}
+
+// onDrop(source) is called when the relay stops by itself. currentSource() returns the RTMP URL to relay, or null for the slate; logo() the logo settings.
+export function startChannelOutput({ currentSource, logo = () => DEFAULT_LOGO, publishUrl, onDrop = () => undefined, ffmpegPath = "ffmpeg" }) {
   let child = null;
   let running = undefined; // what the current ffmpeg is sending: source + logo settings
   let retry = null;
@@ -114,6 +133,7 @@ export function startChannelOutput({ currentSource, logo = () => DEFAULT_LOGO, p
       status = { ...status, error: message };
       console.error(`Channel feed dropped: ${message}`);
       retry = setTimeout(tick, retryDelayMs);
+      onDrop(source);
     });
   }
 

@@ -2,6 +2,10 @@ import { spawn } from "node:child_process";
 import { WebSocketServer } from "ws";
 
 const maxBufferedBytes = 16 * 1024 * 1024;
+// A studio whose connection vanished without closing would hold the output and block its own
+// reconnect, so one that has been silent this long is dropped.
+const pingEveryMs = 5000;
+const silentLimitMs = 15_000;
 
 function ffmpegArgs(output) {
   return [
@@ -41,7 +45,7 @@ export function attachSwitcherOutput(server, { path, authorize, publishUrl, ffmp
 
   function relay(ws, request) {
     const child = spawn(ffmpegPath, ffmpegArgs(publishUrl()), { stdio: ["pipe", "ignore", "pipe"] });
-    const session = { ws, child, user: request.studioUser, startedAt: new Date().toISOString(), bytes: 0 };
+    const session = { ws, child, user: request.studioUser, studioSession: request.studioSession, startedAt: new Date().toISOString(), bytes: 0 };
     active = session;
     let stderr = "";
     let closedReason = "";
@@ -60,7 +64,18 @@ export function attachSwitcherOutput(server, { path, authorize, publishUrl, ffmp
       if (code !== 0) console.error(`Switcher output stopped: ${reason}`);
     });
 
+    let lastHeardMs = Date.now();
+    const heartbeat = setInterval(() => {
+      if (Date.now() - lastHeardMs > silentLimitMs) ws.terminate();
+      else ws.ping();
+    }, pingEveryMs);
+    ws.on("pong", () => {
+      lastHeardMs = Date.now();
+    });
+    ws.on("error", () => undefined);
+
     ws.on("message", (data, isBinary) => {
+      lastHeardMs = Date.now();
       if (!isBinary) return;
       session.bytes += data.length;
       if (child.stdin.writableLength > maxBufferedBytes) {
@@ -71,6 +86,7 @@ export function attachSwitcherOutput(server, { path, authorize, publishUrl, ffmp
       child.stdin.write(data);
     });
     ws.on("close", () => {
+      clearInterval(heartbeat);
       child.stdin.end();
       // Give ffmpeg a moment to flush, then make sure it is gone.
       setTimeout(() => child.kill("SIGTERM"), 3000).unref();
@@ -81,6 +97,10 @@ export function attachSwitcherOutput(server, { path, authorize, publishUrl, ffmp
 
   return {
     status: () => (active ? { active: true, user: active.user, startedAt: active.startedAt } : { active: false }),
+    // Cuts off a studio whose sign-in was ended by an admin.
+    disconnect(studioSession) {
+      if (active?.studioSession === studioSession) active.ws.close(1008, "This studio sign-in was ended");
+    },
     shutdown() {
       active?.ws.close(1001, "Server restarting");
       active?.child.kill("SIGTERM");

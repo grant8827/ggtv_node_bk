@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { createHash, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -12,7 +12,7 @@ import { createMediaStore } from "./media.js";
 import { PLATFORMS, startRestreams } from "./restream.js";
 import { attachGuestRoom } from "./guestRoom.js";
 import { attachChatRoom } from "./chatRoom.js";
-import { DEFAULT_LOGO, startChannelOutput } from "./channelOutput.js";
+import { DEFAULT_LOGO, probeStream, startChannelOutput } from "./channelOutput.js";
 import { FREQUENCIES, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
 import { codeEmail, createMailer, inviteEmail } from "./mailer.js";
 import { startViewers, VIEWER_KEEP_DAYS } from "./viewers.js";
@@ -47,6 +47,10 @@ const scryptAsync = promisify(scrypt);
 
 const sessionCookie = "ggtv_session";
 const sessionTtlMs = 12 * 60 * 60 * 1000;
+// However much it is used, a sign-in ends after this long.
+const sessionMaxMs = 7 * 24 * 60 * 60 * 1000;
+// Studio sign-ins, by a hash of their cookie. Saved with the studio data so a restart or deploy
+// doesn't sign everyone out in the middle of a show.
 const sessions = new Map();
 const loginFailures = new Map();
 const maxLoginFailures = 5;
@@ -137,6 +141,8 @@ function defaultDb() {
     guests: [],
     // Staff studio logins: { id, name, username, passwordHash, permissions, active, createdAt, lastLoginAt }.
     staff: [],
+    // Studio sign-ins: { id, user, role, staffId, createdAt, expiresAt }. The id is a hash, never the cookie itself.
+    sessions: [],
     // Virtual studio: uploaded backgrounds and desks ({ id, kind, name, type, size, file, uploadedAt })
     // stored with the media files, and named presets ({ id, name, config, updatedAt }).
     studioAssets: [],
@@ -202,6 +208,15 @@ function saveDb() {
 }
 
 await saveDb();
+
+for (const { id, ...session } of db.sessions) if (session.expiresAt > Date.now()) sessions.set(id, session);
+
+function saveSessions() {
+  const nowMs = Date.now();
+  for (const [id, session] of sessions) if (session.expiresAt < nowMs) sessions.delete(id);
+  db.sessions = [...sessions].map(([id, session]) => ({ id, ...session }));
+  return saveDb();
+}
 
 const viewers = await startViewers({ pool, dataDir, secret: db.viewerSecret });
 
@@ -350,10 +365,27 @@ async function authenticatedUser(username, password) {
   return { user: staff.username, role: "staff", staffId: staff.id };
 }
 
+// Keyed with the configured studio password, so changing that signs everyone out.
+function sessionId(cookie) {
+  return createHmac("sha256", configuredStudioPassword || "ggtv").update(cookie).digest("hex");
+}
+
+// A sign-in that is being used keeps going, up to sessionMaxMs, so it doesn't run out during a show.
+async function renewSession(request, response, session) {
+  const nowMs = Date.now();
+  const stored = sessions.get(session.token);
+  const expiresAt = Math.min(nowMs + sessionTtlMs, stored.createdAt + sessionMaxMs);
+  if (expiresAt - stored.expiresAt < sessionTtlMs / 12) return;
+  stored.expiresAt = expiresAt;
+  response.setHeader("Set-Cookie", cookieHeader(parseCookies(request.headers.cookie)[sessionCookie], Math.floor((expiresAt - nowMs) / 1000)));
+  await saveSessions();
+}
+
 // A staff member's access is read on every request, so changes and removals apply at once.
 function currentSession(request) {
-  const token = parseCookies(request.headers.cookie)[sessionCookie];
-  if (!token) return null;
+  const cookie = parseCookies(request.headers.cookie)[sessionCookie];
+  if (!cookie) return null;
+  const token = sessionId(cookie);
   const session = sessions.get(token);
   if (!session) return null;
   if (session.expiresAt < Date.now()) {
@@ -382,7 +414,13 @@ function sessionView(session) {
 }
 
 function endStaffSessions(staffId) {
-  for (const [token, session] of sessions) if (session.staffId === staffId) sessions.delete(token);
+  for (const [token, session] of sessions) {
+    if (session.staffId !== staffId) continue;
+    sessions.delete(token);
+    // Their studio may still be sending video.
+    switcherOutput.disconnect(token);
+  }
+  db.sessions = db.sessions.filter((session) => session.staffId !== staffId);
 }
 
 async function login(request, response) {
@@ -402,12 +440,12 @@ async function login(request, response) {
 
   loginFailures.delete(ip);
   const token = randomBytes(32).toString("base64url");
-  sessions.set(token, { ...user, expiresAt: Date.now() + sessionTtlMs });
+  sessions.set(sessionId(token), { ...user, createdAt: Date.now(), expiresAt: Date.now() + sessionTtlMs });
   const staff = user.staffId && db.staff.find((member) => member.id === user.staffId);
   if (staff) {
     staff.lastLoginAt = new Date().toISOString();
-    await saveDb();
   }
+  await saveSessions();
   const session = currentSession({ headers: { cookie: `${sessionCookie}=${token}` } });
   sendJson(response, 200, sessionView(session), { "Set-Cookie": cookieHeader(token, sessionTtlMs / 1000) });
 }
@@ -762,7 +800,47 @@ const channelOutput = startChannelOutput({
   logo: () => db.settings.logo,
   publishUrl: () => `${playoutRtmpUrl}/${channelStream}?key=${db.live.streamKey}`,
   ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
+  // The live show's stream broke off without SRS saying the encoder left: check it is still there.
+  onDrop: (source) => {
+    if (source && db.live.isLive && db.live.encoderConnected) verifyEncoder().catch((error) => console.error("Encoder check failed:", error));
+  },
 });
+
+// SRS tells us when the encoder starts and stops, but a stop is missed if it happens while this
+// server restarts. So after a restart, or when the live relay breaks off, look at the stream itself.
+// `encoderEvents` counts what SRS has told us: its word always wins over a check under way.
+let encoderEvents = 0;
+let verifyingEncoder = false;
+const encoderCheckGapMs = 5000;
+const encoderChecks = 8;
+
+async function verifyEncoder() {
+  if (verifyingEncoder) return;
+  verifyingEncoder = true;
+  const events = encoderEvents;
+  try {
+    for (let misses = 0; misses < encoderChecks;) {
+      const sending = await probeStream(`${playoutRtmpUrl}/${db.live.streamName}`, process.env.FFMPEG_PATH || "ffmpeg");
+      if (events !== encoderEvents || sending === null) return;
+      if (!sending) misses += 1;
+      // One miss can be a hiccup; two in a row means nobody is sending. Keep looking for a while after.
+      const connected = sending || (misses < 2 && db.live.encoderConnected);
+      if (connected !== db.live.encoderConnected) {
+        db.live.encoderConnected = connected;
+        console.warn(connected ? "The live encoder is sending." : "The live encoder is no longer sending.");
+        await saveDb();
+        channelOutput.refresh();
+      }
+      if (sending) return;
+      await new Promise((resolve) => setTimeout(resolve, encoderCheckGapMs));
+      if (events !== encoderEvents) return;
+    }
+  } finally {
+    verifyingEncoder = false;
+  }
+}
+
+if (db.live.encoderConnected) verifyEncoder().catch((error) => console.error("Encoder check failed:", error));
 
 // Sends the channel feed on to YouTube / Facebook, so they carry the same logo as the website and apps.
 const restreams = startRestreams({
@@ -1278,12 +1356,18 @@ async function srsHook(request, response, action) {
   // SRS sends the publisher's query string as `param` on both publish and unpublish.
   const key = new URLSearchParams(String(body.param || "").replace(/^\?/, "")).get("key") || "";
   const isEncoder = body.stream === db.live.streamName;
-  if ((!isEncoder && body.stream !== playoutStream && body.stream !== channelStream) || !timingSafeEqual(digest(key), digest(db.live.streamKey))) {
+  const known = isEncoder || body.stream === playoutStream || body.stream === channelStream;
+  // An encoder that connected before the stream key was reset still leaves with the old key.
+  const keyOk = timingSafeEqual(digest(key), digest(db.live.streamKey))
+    || (isEncoder && action === "unpublish" && Boolean(db.live.encoderKey) && timingSafeEqual(digest(key), digest(db.live.encoderKey)));
+  if (!known || !keyOk) {
     sendJson(response, 403, { code: 1 });
     return;
   }
   if (isEncoder) {
+    encoderEvents += 1;
     db.live.encoderConnected = action === "publish";
+    db.live.encoderKey = action === "publish" ? key : null;
     await saveDb();
     // Switch the channel feed to (or off) the live show right away.
     setImmediate(() => channelOutput.refresh());
@@ -1347,9 +1431,12 @@ const routes = [
   ["GET", "/health", false, (request, response) => sendJson(response, 200, { status: "ok" })],
 
   ["POST", "/api/auth/login", false, login],
-  ["POST", "/api/auth/logout", false, (request, response) => {
+  ["POST", "/api/auth/logout", false, async (request, response) => {
     const session = currentSession(request);
-    if (session) sessions.delete(session.token);
+    if (session) {
+      sessions.delete(session.token);
+      await saveSessions();
+    }
     sendJson(response, 200, { ok: true }, { "Set-Cookie": cookieHeader("", 0) });
   }],
   ["GET", "/api/auth/session", true, (request, response, { session }) => sendJson(response, 200, sessionView(session))],
@@ -1406,8 +1493,10 @@ const routes = [
     if (streamName === playoutStream || streamName === channelStream) throw new HttpError(400, `"${streamName}" is used by the server's own streams. Choose another stream name.`);
     if (streamName !== db.live.streamName) {
       // Encoders on the old name are no longer the channel's encoder.
+      encoderEvents += 1;
       db.live.streamName = streamName;
       db.live.encoderConnected = false;
+      db.live.encoderKey = null;
     }
     db.settings = { ...db.settings, hlsBaseUrl, rtmpIngestUrl };
     await saveDb();
@@ -1798,6 +1887,7 @@ const server = createServer(async (request, response) => {
     const session = currentSession(request);
     if (route.access && !session) throw new HttpError(401, "Sign in to the studio to continue");
     if (route.access && !allowed(session, route.access)) throw new HttpError(403, "Your staff account doesn't have access to this. Ask an admin.");
+    if (session) await renewSession(request, response, session);
     await route.handler(request, response, { params: route.params, session });
   } catch (error) {
     if (error instanceof HttpError) {
@@ -1826,6 +1916,7 @@ function authorizeStudioSocket(request, access) {
   if (!allowed(session, access)) return "403 Forbidden";
   if (!sameOrigin(request)) return "403 Forbidden";
   request.studioUser = session.user;
+  request.studioSession = session.token;
   return null;
 }
 
