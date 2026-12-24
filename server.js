@@ -706,6 +706,7 @@ function nextBreakAt() {
 const playout = startPlayout({
   getPlan: playoutPlan,
   nextBreakAt,
+  logo: () => db.settings.logo,
   publishUrl: () => `${playoutRtmpUrl}/${playoutStream}?key=${db.live.streamKey}`,
   ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
 });
@@ -797,6 +798,8 @@ const channelOutput = startChannelOutput({
     if (!db.live.isLive && playout.status().state === "playing") return `${playoutRtmpUrl}/${playoutStream}`;
     return null;
   },
+  // The playout draws the logo itself, so playlists are only encoded once.
+  isFinished: (source) => source === `${playoutRtmpUrl}/${playoutStream}`,
   logo: () => db.settings.logo,
   publishUrl: () => `${playoutRtmpUrl}/${channelStream}?key=${db.live.streamKey}`,
   ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",

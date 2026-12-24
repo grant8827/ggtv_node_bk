@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_LOGO, frame, logoFilter, logoImage, logoOverlay } from "./channelOutput.js";
 
 const tickMs = 1000;
 const retryDelayMs = 10_000;
@@ -39,16 +40,24 @@ function startPosition(items, elapsedSec) {
 
 // `breakInSec`: seconds from now until a break starts, if one is coming. When the countdown falls
 // within this item, it is drawn into the picture so every viewer sees it in step with the video.
-function ffmpegArgs(item, offsetSec, output, breakInSec = null) {
+// The logo is drawn here too: the channel feed passes this picture on without encoding it again.
+export function ffmpegArgs(item, offsetSec, output, breakInSec = null, logo = DEFAULT_LOGO) {
   // A movie plays to its real end, whatever length was entered; the extra only stops a link that never ends.
   const lengthSec = item.durationMinutes * 60 + (item.playToEnd ? endlessGuardSec : 0);
   const limit = item.durationMinutes > 0 ? Math.max(1, lengthSec - offsetSec) : null;
   const countdownAt = breakInSec === null ? null : breakInSec - countdownSeconds;
   const countdown = countdownAt !== null && countdownAt > -countdownSeconds && (limit === null || countdownAt < limit);
-  // Scale every item to one format so the outgoing stream stays consistent between items.
-  const video = countdown
-    ? ["-filter_complex", "[0:v]scale=-2:720,fps=30[base];[base][1:v]overlay=x=W-w-32:y=32:eof_action=pass:format=auto[v]", "-map", "[v]", "-map", "0:a?"]
-    : ["-vf", "scale=-2:720,fps=30"];
+  // Fit every item into one format so the outgoing stream stays consistent between items.
+  const steps = [`[0:v]${frame}[base]`];
+  let picture = "base";
+  if (countdown) {
+    steps.push(`[${picture}][1:v]overlay=x=W-w-32:y=32:eof_action=pass:format=yuv420[counted]`);
+    picture = "counted";
+  }
+  if (logo.enabled) {
+    steps.push(logoFilter(countdown ? 2 : 1, logo), `${logoOverlay(picture, logo)}[branded]`);
+    picture = "branded";
+  }
   return [
     "-hide_banner", "-loglevel", "error", "-nostdin",
     "-re",
@@ -60,10 +69,12 @@ function ffmpegArgs(item, offsetSec, output, breakInSec = null) {
     ...(countdown
       ? [...(countdownAt >= 0 ? ["-itsoffset", countdownAt.toFixed(2)] : ["-ss", (-countdownAt).toFixed(2)]), "-framerate", "1", "-i", countdownImages]
       : []),
+    ...(logo.enabled ? ["-loop", "1", "-framerate", "1", "-i", logoImage] : []),
     ...(limit ? ["-t", String(limit)] : []),
-    ...video,
-    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-    "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+    "-filter_complex", steps.join(";"), "-map", `[${picture}]`, "-map", "0:a?",
+    // Encoded once at superfast, this looks better than the two veryfast passes it replaced.
+    "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+    "-b:v", "3000k", "-maxrate", "3000k", "-bufsize", "6000k",
     "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
     "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
     "-f", "flv", output,
@@ -98,8 +109,8 @@ const IDLE = { state: "idle", kind: null, slotId: null, slotTitle: null, playlis
 //     elapsedSec?: number – how far in it should be if it has no such position (a movie, after a restart)
 //     onFinished?: fn     – called when a non-looping plan (a break or movie) has played every item }
 // A new key replaces whatever is playing. `nextBreakAt` returns when the next break starts (ms), or
-// null, so a countdown can be shown before it.
-export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ffmpegPath = "ffmpeg" }) {
+// null, so a countdown can be shown before it. `logo` returns the logo settings.
+export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, logo = () => DEFAULT_LOGO, ffmpegPath = "ffmpeg" }) {
   let job = null;
   let status = IDLE;
   const positions = new Map();
@@ -114,7 +125,9 @@ export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ff
       const breakAt = current.plan.kind === "break" ? null : nextBreakAt();
       const breakInSec = breakAt === null ? null : (breakAt - Date.now()) / 1000;
       current.countdownFor = breakAt;
-      const child = spawn(ffmpegPath, ffmpegArgs(item, offsetSec, publishUrl(), breakInSec), { stdio: ["ignore", "ignore", "pipe"] });
+      const logoSettings = logo();
+      current.logoKey = JSON.stringify(logoSettings);
+      const child = spawn(ffmpegPath, ffmpegArgs(item, offsetSec, publishUrl(), breakInSec, logoSettings), { stdio: ["ignore", "ignore", "pipe"] });
       current.child = child;
       let stderr = "";
       child.stderr.on("data", (chunk) => {
@@ -169,7 +182,7 @@ export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ff
       if (current.stopped) break;
 
       const ranSeconds = (Date.now() - started) / 1000;
-      // Restarted part-way through to add the countdown for a break: carry on from the same spot.
+      // Restarted part-way through to add a break's countdown or move the logo: carry on from the same spot.
       if (current.restart) {
         current.restart = false;
         offsetSec += Math.floor(ranSeconds);
@@ -256,11 +269,19 @@ export function startPlayout({ getPlan, publishUrl, nextBreakAt = () => null, ff
     current.child.kill("SIGTERM");
   }
 
+  // The logo was changed in the studio: restart the item where it is, with the new logo.
+  function ensureLogo(current) {
+    if (!current.child || current.restart || current.logoKey === JSON.stringify(logo())) return;
+    current.restart = true;
+    current.child.kill("SIGTERM");
+  }
+
   function tick() {
     const plan = getPlan();
     const key = plan?.key ?? null;
     if (job?.key === key && !job.finished) {
       ensureCountdown(job);
+      ensureLogo(job);
       return;
     }
     stop();
