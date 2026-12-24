@@ -1,0 +1,25 @@
+# Every push to main updates this part of GGTV on the DigitalOcean server.
+name: Update DigitalOcean
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send the code to main-server and restart it
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          echo "157.245.240.123 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIITLFrR5O6Z7R7KsvAi8dNH3IUx+b4oCbPV9B/cyD4r4" > "$RUNNER_TEMP/known_hosts"
+          git archive HEAD | ssh -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 root@157.245.240.123 node_bk
