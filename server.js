@@ -14,6 +14,7 @@ import { attachGuestRoom } from "./guestRoom.js";
 import { attachChatRoom } from "./chatRoom.js";
 import { DEFAULT_LOGO, probeStream, startChannelOutput } from "./channelOutput.js";
 import { FREQUENCIES, occurrences, seriesFinished, validTimeZone } from "./breakRepeat.js";
+import { pickUpNext } from "./upNext.js";
 import { codeEmail, createMailer, inviteEmail } from "./mailer.js";
 import { startViewers, VIEWER_KEEP_DAYS } from "./viewers.js";
 
@@ -736,39 +737,73 @@ function guideEntries(nowMs, { ends = true } = {}) {
 const holdBeforeBreakMs = 30000;
 const holdAfterBreakMs = 20000;
 let shownNow = null;
+let shownNext = null; // what is on after shownNow: they change together
 let lastBreakMs = 0;
 
 function updateShownNow() {
   const run = playout.status();
   if (db.live.isLive || !["playing", "starting"].includes(run.state)) {
     shownNow = null;
+    shownNext = null;
     return;
   }
   const nowMs = Date.now();
   if (run.kind === "break") {
     lastBreakMs = nowMs;
-    // When each video after the break starts depends on the break, so no times are promised.
-    shownNow = shownNow
-      ? { ...shownNow, upcoming: shownNow.upcoming.map((item) => ({ ...item, start: null })) }
-      : { slotTitle: "GGTV", itemTitle: null, nextItemTitle: null, upcoming: [] };
+    if (!shownNow) {
+      shownNow = { slotTitle: "GGTV", itemTitle: null };
+      shownNext = upNext();
+    }
     return;
   }
   // Between two programmes nothing has a title yet: keep the last one until the next is on.
   if (shownNow && run.state === "starting") return;
-  // A scheduled show takes over from the playlist, so its videos after that start aren't coming up.
-  const now = new Date(nowMs).toISOString();
-  const nextShow = guideEntries(nowMs, { ends: false }).find((entry) => entry.start > now)?.start;
-  const upcoming = (run.upcoming ?? []).filter((item) => !nextShow || (item.start && item.start < nextShow));
-  const next = { slotTitle: run.slotTitle, itemTitle: run.itemTitle, nextItemTitle: run.nextItemTitle, upcoming };
+  // At a show's start and end the schedule is a moment ahead of the player: wait for it to switch.
+  const show = currentShow(nowMs);
+  const showIsDue = Boolean(show && playableItems(show.entry.items).length);
+  if (shownNow && showIsDue !== (run.kind === "movie" || run.kind === "program")) return;
+  const next = { slotTitle: run.slotTitle, itemTitle: run.itemTitle };
   const sameProgramme = shownNow && shownNow.slotTitle === next.slotTitle && shownNow.itemTitle === next.itemTitle;
   if (shownNow && !sameProgramme) {
     const breakAt = nextBreakAt();
     if (nowMs - lastBreakMs < holdAfterBreakMs || (shownNow.itemTitle && breakAt !== null && breakAt - nowMs < holdBeforeBreakMs)) return;
   }
   shownNow = next;
+  shownNext = upNext();
 }
 
 setInterval(updateShownNow, 1000);
+
+// The day "up next" covers is the channel's own, wherever the viewer is.
+const channelTimeZone = process.env.CHANNEL_TIME_ZONE || "America/New_York";
+
+// When the show on now ends (ms), Infinity for a live show with no slot in the schedule, or null while
+// the playlist is on. A program without its video never takes over from the playlist.
+function currentShowEnd(nowMs) {
+  const slotEnd = (isSlot) => {
+    const slot = db.schedule.filter(isSlot).flatMap((entry) => occurrences(entry, nowMs, nowMs + 1, 1))[0];
+    return slot ? Date.parse(slot.end) : null;
+  };
+  if (db.live.isLive) return slotEnd((entry) => !["break", "playlist", "movie", "program"].includes(entry.kind)) ?? Infinity;
+  const show = currentShow(nowMs);
+  return show ? Date.parse(airingEnd(show.entry, show.start)) : slotEnd((entry) => entry.kind === "playlist");
+}
+
+let upNextCache = { atMs: 0, item: null };
+
+// Asked for by every viewer's app, so worked out at most once a second.
+function upNext() {
+  const nowMs = Date.now();
+  if (nowMs - upNextCache.atMs < 1000) return upNextCache.item;
+  const shows = db.schedule
+    .filter((entry) => entry.kind !== "break")
+    .flatMap((entry) => occurrences(entry, nowMs, nowMs + DAY_MS, 300).map(({ start }) => ({ title: entry.title, start })));
+  const fill = db.channel.fillPlaylistId && db.playlists.find((item) => item.id === db.channel.fillPlaylistId);
+  const playlistTitle = playableItems(fill?.items).length ? fill.name : null;
+  const item = pickUpNext({ nowMs, timeZone: channelTimeZone, shows, currentEnd: currentShowEnd(nowMs), playlistTitle });
+  upNextCache = { atMs: nowMs, item };
+  return item;
+}
 
 function publicLive() {
   const { isLive, title, description, startedAt, encoderConnected } = db.live;
@@ -777,6 +812,7 @@ function publicLive() {
   // the apps don't flash OFF AIR between programmes.
   const source = isLive ? "live" : run.state === "playing" || run.state === "starting" ? "playlist" : "off";
   if (source === "playlist" && !shownNow) updateShownNow();
+  const next = source === "playlist" ? shownNext : upNext();
   return {
     isLive,
     source,
@@ -784,7 +820,11 @@ function publicLive() {
     description,
     startedAt,
     encoderConnected,
-    nowPlaying: source === "playlist" ? shownNow : null,
+    // Apps from before `upNext` read the next item from nowPlaying.
+    nowPlaying: source === "playlist" && shownNow
+      ? { ...shownNow, nextItemTitle: next?.title ?? null, upcoming: next ? [next] : [] }
+      : null,
+    upNext: next,
     // Every screen plays the channel feed, which carries the logo where the studio placed it.
     hlsUrl: `${hlsBaseUrl()}/${channelStream}.m3u8`,
   };
